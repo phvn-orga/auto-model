@@ -1,0 +1,11 @@
+{
+  "name": "auto-model",
+  "owner": { "name": "phvn-orga" },
+  "plugins": [
+    {
+      "name": "auto-model",
+      "source": "./plugin",
+      "description": "Picks the model and effort of each prompt and each subagent: the cheapest that will do the work well, with one Haiku call."
+    }
+  ]
+}
