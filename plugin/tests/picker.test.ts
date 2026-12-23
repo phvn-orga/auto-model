@@ -1,0 +1,683 @@
+import { expect, mock, test } from 'claude-code/testing'
+import type { Plugin } from 'claude-code/testing'
+
+import type { AutoModelState } from '../types'
+import { EMPTY } from '../hooks/picker'
+import { DECISIONS_KEEP } from '../hooks/rules'
+import type { Decision, TopicView } from '../hooks/rules'
+
+const NOW = 1_800_000_000_000
+
+// The main thread's cache and context as the engine measures them.
+type Cache = { tokens?: number; isWarm?: boolean }
+const SMALL: Cache = { tokens: 12_000, isWarm: true }
+const WARM_BIG: Cache = { tokens: 150_000, isWarm: true }
+const COLD_BIG: Cache = { tokens: 150_000, isWarm: false }
+
+// A classifier reply for the tests, its fields in the contract's order.
+const reply = (p: { model: string; effort: string; reason?: string; size?: string; feasibility?: string; effortReason?: string }) => ({
+  size: p.size ?? 'medium',
+  model: p.model,
+  modelReason: p.reason ?? '',
+  feasibility: p.feasibility ?? 'switch',
+  effort: p.effort,
+  effortReason: p.effortReason ?? '',
+})
+
+type Options = {
+  cache?: Cache
+  auto?: Partial<AutoModelState>
+  /** The topics mod's register as it stores it; absent: the mod is not there. */
+  topics?: unknown
+  pick?: object | string | null
+  dropPrompts?: boolean
+  /** The started subagent as the engine keeps it: its definition's model and effort, if any. */
+  agent?: object
+  /** The model the engine resolves for a spawned subagent; absent, the call's or its parent's. */
+  spawned?: string
+  /** What the person answers to a held prompt's question: a label, `null` to dismiss it, or a function of the question. */
+  answer?: string | null | ((question: string) => string | null | Promise<string | null>)
+  messages?: number
+  /** The tool uses each main-thread request answers with. */
+  toolUses?: { id: string; name: string; input: unknown }[]
+  /** Why the engine refuses a compaction; absent, it compacts. */
+  compactSkip?: string
+}
+
+// What a compaction leaves: its summary, at least.
+const SUMMARY = [{ role: 'user', text: 'The conversation so far, summarized.', toolUses: [] }]
+
+// Stands for what the mod stored, the topics mod's register, the engine's
+// measures, the classifier's reply, the person's answers, and the bottom of
+// each chain the tests raise.
+const engine = (on: any, opts: Options) => {
+  const values: Record<string, any> = { picker: { ...EMPTY, session: 's1', ...opts.auto } }
+  let version = 1
+  let session = 's1'
+  let cache = opts.cache ?? {}
+  let messages = opts.messages ?? 0
+  const seen = {
+    asks: [] as string[],
+    questions: [] as { question: string; options: string[] }[],
+    steps: [] as any[],
+    spawns: [] as any[],
+    submitted: [] as string[],
+    filled: [] as string[],
+    compactions: 0,
+    loads: [] as any[],
+    isPickingDuringAsk: [] as boolean[],
+  }
+  const clock = mock.clock(on, { now: NOW })
+  on('session.id', () => ({ value: session }))
+  on('session.usage', () => ({
+    value: { startedAt: 0, context: { window: 200_000, ...(cache.tokens === undefined ? {} : { tokens: cache.tokens }) }, rateLimits: [], ...(cache.isWarm === undefined ? {} : { promptCache: { isWarm: cache.isWarm, ttl: '5m' } }) },
+  }))
+  on('session.messages', () => ({ value: Array.from({ length: messages }, () => ({ role: 'user', content: 'x' })) }))
+  on('state.get', (_: any, e: any, next: any) => {
+    if (e.plugin === 'auto-model' && e.key === 'picker') return { value: { value: { shape: 'auto-model-1', value: values.picker }, version } }
+    if (e.plugin === 'topics' && e.key === 'register') return { value: { value: opts.topics, version: 1 } }
+    return next(e)
+  })
+  on('state.set', (_: any, e: any, next: any) => {
+    if (e.plugin !== 'auto-model') return next(e)
+    if (e.ifVersion !== undefined && e.ifVersion !== version) return { value: { isSet: false, version } }
+    values.picker = e.value.value
+    version += 1
+    return { value: { isSet: true, version } }
+  })
+  on('model.complete', (_: any, e: any) => {
+    seen.asks.push(e.prompt)
+    seen.isPickingDuringAsk.push(values.picker.isPicking === true)
+    const usage = { input_tokens: 400, output_tokens: 30, cache_read_input_tokens: 2000, cache_creation_input_tokens: 0 }
+    if (opts.pick === null) return { value: { isAnswered: false, reason: 'empty-reply', usage } }
+    const text = typeof opts.pick === 'string' ? opts.pick : JSON.stringify(reply((opts.pick as any) ?? { model: 'sonnet', effort: 'low', reason: 'a lookup' }))
+    return { value: { isAnswered: true, text, usage, model: 'claude-haiku-5-5', isSchemaApplied: true } }
+  })
+  // The person's answer to `$.ui.ask`, which the engine raises as an AskUserQuestion call.
+  on('tool.call', { tool: 'AskUserQuestion' }, async (_: any, e: any) => {
+    const q = e.questions[0]
+    seen.questions.push({ question: q.question, options: q.options.map((o: any) => o.label) })
+    const answer = typeof opts.answer === 'function' ? await opts.answer(q.question) : opts.answer
+    if (answer === null || answer === undefined) return { deny: 'dismissed' }
+    return { result: { questions: e.questions, answers: { [q.question]: answer } } }
+  })
+  on('agent.spawn', (_: any, e: any) => (seen.spawns.push(e), { model: opts.spawned ?? e.model ?? e.parentModel, agentId: 'a1' }))
+  on('agent.list', () => ({ value: [{ id: 'a1', model: 'claude-opus-5-5', ...opts.agent }] }))
+  on('turn.start', (_: any, e: any) => ({ turnId: e.turnId }))
+  on('turn.step', async function* (_: any, e: any) {
+    seen.steps.push(e)
+    return { turnId: e.turnId, index: e.index, answer: '', toolUses: opts.toolUses ?? [], stopReason: 'end_turn', usage: null }
+  })
+  on('prompt.submit', (_: any, e: any) => (opts.dropPrompts ? { drop: 'refused' } : (seen.submitted.push(e.text), { text: e.text })))
+  on('prompt.fill', (_: any, e: any) => (seen.filled.push(e.text), { isFilled: true }))
+  on('session.compact', () => ((seen.compactions += 1), opts.compactSkip ? { skip: opts.compactSkip } : { messages: SUMMARY }))
+  // The kit cannot answer the `{ id }` of a swap, which only the engine does: it refuses each one.
+  on('session.load', (_: any, e: any) => (seen.loads.push(e), { skip: 'the test kit swaps no conversation' }))
+  on('session.start', (_: any, e: any) => ({ cwd: e.cwd }))
+  on('ui.toast', () => ({ value: undefined }))
+  return {
+    seen,
+    clock,
+    auto: () => values.picker as AutoModelState,
+    setCache: (c: Cache) => (cache = c),
+    setMessages: (n: number) => (messages = n),
+    setSession: (id: string) => (session = id),
+  }
+}
+
+const COMPOSER = { origin: { kind: 'composer' }, wait: false } as const
+
+// One main turn from a typed prompt: its start, then its first request, read to the end.
+const mainTurn = async ($: any, text: string, turnId = 't1') => {
+  await $.prompt.submit({ text, ...COMPOSER })
+  await $.turn.start({ text, turnId })
+  await request($, { turnId, index: 0 })
+}
+
+// One request of a turn, read to the end.
+const request = async ($: any, e: object) => {
+  const stream = $.turn.step({ model: 'claude-opus-5-5', effort: 'high', messageCount: 3, ...e })
+  for await (const _ of stream) {
+  }
+  return stream.result
+}
+
+test('on a small context the main turn takes the classifier model and effort', async ($, on) => {
+  const { seen, auto } = engine(on, { cache: SMALL })
+  await mainTurn($, 'where is parsePrefix defined?')
+  expect(seen.asks[0]).toContain('where is parsePrefix defined?')
+  expect(seen.steps[0]).toMatchObject({ model: 'sonnet', effort: 'low' })
+  expect(auto().applied).toEqual({ model: 'sonnet', effort: 'low', source: 'auto', isHeld: false })
+  expect(auto().spent.calls).toBe(1)
+})
+
+test('the picking flag is up while the classifier runs, down once the model is chosen', async ($, on) => {
+  const { seen, auto } = engine(on, { cache: SMALL })
+  await mainTurn($, 'where is parsePrefix defined?')
+  expect(seen.isPickingDuringAsk).toEqual([true])
+  expect(auto().isPicking).toBe(false)
+})
+
+test('a failing classifier still lowers the picking flag, and changes nothing', async ($, on) => {
+  const { seen, auto } = engine(on, { cache: SMALL, pick: null })
+  await mainTurn($, 'hello')
+  expect(auto().isPicking).toBe(false)
+  expect(seen.steps[0]).toMatchObject({ model: 'claude-opus-5-5', effort: 'high' })
+})
+
+test("on a warm, large context the model stays and only the effort follows, the engine's measures saying so", async ($, on) => {
+  const { seen, auto } = engine(on, { cache: WARM_BIG })
+  await mainTurn($, 'rename foo to bar')
+  expect(seen.steps[0]).toMatchObject({ model: 'claude-opus-5-5', effort: 'low' })
+  expect(seen.asks[0]).toContain('prompt cache: warm')
+  expect(seen.asks[0]).toContain('context: 150k tokens')
+  expect(auto().applied?.isHeld).toBe(true)
+  expect(auto().pick?.feasibility).toBe('keep')
+  expect(auto().history.at(-1)).toMatchObject({ wanted: 'sonnet', kept: 'opus', heldReason: '150k tokens in context, over the 40k a switch allows', effort: 'low', tokens: 150_000 })
+})
+
+test('a pinned model applies even on a warm cache, the effort staying the classifier one', async ($, on) => {
+  const { seen, auto } = engine(on, { cache: WARM_BIG, auto: { pin: 'haiku' } })
+  await mainTurn($, 'explain this')
+  expect(seen.asks[0]).toContain('model chosen by the user: haiku')
+  expect(seen.steps[0]).toMatchObject({ model: 'haiku', effort: 'low' })
+  expect(auto().history.at(-1)).toMatchObject({ wanted: 'sonnet', kept: 'haiku', heldReason: 'the model is pinned', source: 'pin' })
+})
+
+test('a prompt typed during a turn makes its next request pick again, on that prompt', async ($, on) => {
+  const { seen } = engine(on, { cache: SMALL })
+  await mainTurn($, 'where is parsePrefix defined?')
+  await $.prompt.submit({ text: 'and refactor the whole parser', ...COMPOSER, turnId: 't1' } as any)
+  await request($, { turnId: 't1', index: 1 })
+  expect(seen.asks).toHaveLength(2)
+  expect(seen.asks[1]).toContain('and refactor the whole parser')
+})
+
+test('a prompt typed during a turn but dropped beneath picks nothing again', async ($, on) => {
+  const { seen } = engine(on, { cache: SMALL, dropPrompts: true })
+  await mainTurn($, 'where is it?')
+  await $.prompt.submit({ text: 'rewrite everything', ...COMPOSER, turnId: 't1' } as any)
+  await request($, { turnId: 't1', index: 1 })
+  expect(seen.asks).toHaveLength(1)
+})
+
+test('a prompt queued to wait for the next turn does not make the running one pick again', async ($, on) => {
+  const { seen } = engine(on, { cache: SMALL })
+  await mainTurn($, 'where is it?')
+  await $.prompt.submit({ text: 'next: write the migration', origin: { kind: 'composer' }, wait: true, turnId: 't1' } as any)
+  await request($, { turnId: 't1', index: 1 })
+  expect(seen.asks).toHaveLength(1)
+})
+
+test("a prompt typed before the first request is classified with the turn's own", async ($, on) => {
+  const { seen } = engine(on, { cache: SMALL })
+  await $.prompt.submit({ text: 'hi', ...COMPOSER })
+  await $.turn.start({ text: 'hi', turnId: 't1' })
+  await $.prompt.submit({ text: 'now refactor the parser', ...COMPOSER, turnId: 't1' } as any)
+  await request($, { turnId: 't1', index: 0 })
+  expect(seen.asks).toHaveLength(1)
+  expect(seen.asks[0]).toContain('hi')
+  expect(seen.asks[0]).toContain('now refactor the parser')
+})
+
+test('without a prompt typed during the turn, its later requests do not pick again', async ($, on) => {
+  const { seen } = engine(on, { cache: SMALL })
+  await mainTurn($, 'where is it?')
+  await request($, { turnId: 't1', index: 1 })
+  expect(seen.asks).toHaveLength(1)
+})
+
+test('what a turn did is read off its requests: a prompt typed into it is told so, and keeps its level', async ($, on) => {
+  const opts: Options = { cache: SMALL, pick: { model: 'opus', effort: 'high', reason: 'design' }, toolUses: [{ id: 'u1', name: 'Edit', input: {} }, { id: 'u2', name: 'Bash', input: {} }] }
+  const { seen } = engine(on, opts)
+  await mainTurn($, 'design the cache layer')
+  opts.pick = { model: 'haiku', effort: 'low', reason: 'a lookup' }
+  await $.prompt.submit({ text: 'also, where is foo?', ...COMPOSER, turnId: 't1' } as any)
+  await request($, { turnId: 't1', index: 1 })
+  expect(seen.asks[1]).toContain('typed during a running turn: yes, 1 file edits and 2 tool calls so far')
+  expect(seen.steps[1]).toMatchObject({ model: 'claude-opus-5-5', effort: 'high' })
+})
+
+test('an interrupted turn with nothing said keeps the answer before it', async ($, on) => {
+  const { auto } = engine(on, { auto: { lastAnswer: 'Markdown or plain text?' } })
+  on('turn.complete', (_: any, e: any) => ({ text: e.answer }))
+  await $.turn.complete({ turnId: 't1', answer: '', reason: 'aborted' } as any)
+  expect(auto().lastAnswer).toBe('Markdown or plain text?')
+})
+
+test('a # prefix leaves the prompt and picks the model of the next turn', async ($, on) => {
+  const { seen } = engine(on, { cache: WARM_BIG })
+  await $.prompt.submit({ text: '#haiku list the TODOs', ...COMPOSER } as any)
+  expect(seen.submitted).toEqual(['list the TODOs'])
+  await $.turn.start({ text: 'list the TODOs', turnId: 't1' })
+  await request($, { turnId: 't1', index: 0 })
+  expect(seen.steps[0]).toMatchObject({ model: 'haiku', effort: 'low' })
+})
+
+test('a # prefix opens a prompt with an image too, and one sent from a phone', async ($, on) => {
+  const { seen } = engine(on, { cache: WARM_BIG })
+  await $.prompt.submit({ text: '#opus why is this broken', ...COMPOSER, attachments: [{ id: 'i1', type: 'image' }] } as any)
+  await $.prompt.submit({ text: '#haiku list them', origin: { kind: 'bridge' }, wait: false } as any)
+  expect(seen.submitted).toEqual(['why is this broken', 'list them'])
+})
+
+test('a prefixed prompt dropped further down does not carry its model to the next', async ($, on) => {
+  const { auto } = engine(on, { dropPrompts: true })
+  await $.prompt.submit({ text: '#fable investigate', ...COMPOSER } as any)
+  expect(auto().once).toBeNull()
+})
+
+test('a request the engine moved to a fallback model keeps it, and the effort a skill sets stands', async ($, on) => {
+  const { seen } = engine(on, { cache: SMALL })
+  await mainTurn($, 'where is it?')
+  await request($, { turnId: 't1', index: 1, model: 'claude-sonnet-5-5' })
+  expect(seen.steps[1]).toMatchObject({ model: 'claude-sonnet-5-5', effort: 'low' })
+  await request($, { turnId: 't1', index: 2, effort: 'max' })
+  expect(seen.steps[2]).toMatchObject({ model: 'sonnet', effort: 'max' })
+})
+
+test('each classified turn joins the history with its size, both reasons, the model wanted and the one kept', async ($, on) => {
+  const pick = { model: 'sonnet', effort: 'low', reason: 'a lookup', size: 'small', effortReason: 'nothing to weigh' }
+  const { auto } = engine(on, { cache: SMALL, pick })
+  await mainTurn($, 'where is parsePrefix defined?')
+  expect(auto().pick).toEqual({ size: 'small', model: 'sonnet', modelReason: 'a lookup', feasibility: 'switch', effort: 'low', effortReason: 'nothing to weigh', guide: auto().pick!.guide })
+  expect(auto().history).toEqual([{ at: NOW, size: 'small', wanted: 'sonnet', kept: 'sonnet', heldReason: null, effort: 'low', modelReason: 'a lookup', effortReason: 'nothing to weigh', source: 'auto', tokens: 12_000 }])
+})
+
+const past = (i: number, over: Partial<Decision> = {}): Decision => ({ at: NOW + i, size: 'small', wanted: 'haiku', kept: 'haiku', heldReason: null, effort: 'low', modelReason: '', effortReason: '', source: 'auto', tokens: null, ...over })
+
+test('a turn the classifier gives no pick for adds nothing to the history; past its bound it drops its oldest', async ($, on) => {
+  const full = Array.from({ length: DECISIONS_KEEP }, (_, i) => past(i - DECISIONS_KEEP))
+  const opts: Options = { cache: SMALL, auto: { history: full }, pick: null }
+  const { auto } = engine(on, opts)
+  await mainTurn($, 'hello')
+  expect(auto().history).toEqual(full)
+  opts.pick = undefined
+  await mainTurn($, 'where is parsePrefix defined?', 't2')
+  expect(auto().history).toHaveLength(DECISIONS_KEEP)
+  expect(auto().history[0]).toEqual(full[1]!)
+  expect(auto().history.at(-1)?.at).toBe(NOW)
+})
+
+// ---- The topics mod, read when it is there ----
+
+const topic = (label: string, over: Partial<TopicView> = {}): TopicView => ({
+  label,
+  state: 'active',
+  history: ['the plan is written'],
+  next: ['build it'],
+  model: 'opus',
+  effort: 'high',
+  updatedAt: NOW - 60_000,
+  ...over,
+})
+
+test("the classifier reads the topics mod's register when it is there", async ($, on) => {
+  const { seen } = engine(on, { cache: SMALL, topics: [topic('design', { state: 'awaiting', next: ['choose the store'] }), { label: 'broken' }] })
+  await mainTurn($, 'the second one')
+  expect(seen.asks[0]).toContain('- [awaiting] design')
+  expect(seen.asks[0]).toContain('remaining (opus high): choose the store')
+  expect(seen.asks[0]).not.toContain('broken')
+})
+
+test('without the topics mod, the classifier is told none were recorded and the turn picks all the same', async ($, on) => {
+  const { seen } = engine(on, { cache: SMALL })
+  await mainTurn($, 'the second one')
+  expect(seen.asks[0]).toContain('<topics>\n(none recorded)\n</topics>')
+  expect(seen.steps[0]).toMatchObject({ model: 'sonnet', effort: 'low' })
+})
+
+const WEAK = (n: number) => Array.from({ length: n }, (_, i) => past(i, { wanted: 'haiku', kept: 'opus' }))
+
+test('an open topic at the running level holds a cheaper model back; without the mod, the streak alone proposes it', async ($, on) => {
+  const opts: Options = { cache: WARM_BIG, auto: { lastModel: 'claude-opus-5-5', history: WEAK(4) }, pick: { model: 'haiku', effort: 'low' }, topics: [topic('design')], answer: 'Keep Opus 5.5' }
+  const { seen } = engine(on, opts)
+  await $.prompt.submit({ text: 'ok', ...COMPOSER } as any)
+  expect(seen.questions).toHaveLength(0)
+  opts.topics = undefined
+  await $.prompt.submit({ text: 'ok', ...COMPOSER } as any)
+  expect(seen.questions[0]?.question).toContain('Haiku would do for what follows.')
+})
+
+// ---- A held prompt, asked through the dialog a phone answers too ----
+
+test('a typed prompt over a large cold context is held and asked about; Cancel puts it back in the box', async ($, on) => {
+  const { seen } = engine(on, { cache: COLD_BIG, answer: 'Cancel' })
+  const r = await $.prompt.submit({ text: 'go on', ...COMPOSER } as any)
+  expect(seen.questions[0]?.question).toContain('The prompt cache expired: sending now re-reads the whole context, 150k tokens.')
+  expect(seen.questions[0]?.options).toEqual(['Cancel', 'New conversation', 'Compact', 'Send anyway'])
+  expect(r.drop).toContain('back in the box')
+  expect(seen.filled).toEqual(['go on'])
+  expect(seen.submitted).toEqual([])
+})
+
+test('a dismissed question puts the held prompt back in the box', async ($, on) => {
+  const { seen } = engine(on, { cache: COLD_BIG, answer: null })
+  const r = await $.prompt.submit({ text: 'go on', ...COMPOSER } as any)
+  expect(r.drop).toBeDefined()
+  expect(seen.filled).toEqual(['go on'])
+})
+
+test('Send anyway lets the held prompt through', async ($, on) => {
+  const { seen } = engine(on, { cache: COLD_BIG, answer: 'Send anyway' })
+  const r = await $.prompt.submit({ text: 'go on', ...COMPOSER } as any)
+  expect(r.text).toBe('go on')
+  expect(seen.submitted).toEqual(['go on'])
+})
+
+// The engine refuses a compaction or a swap from a prompt.submit hook: the
+// prompt leaves it, and goes again once the session call ran.
+test('Compact compacts once the prompt left its hook, then sends it again as the person\'s, and the next turn may switch model', async ($, on) => {
+  const { seen, auto, clock } = engine(on, { cache: COLD_BIG, answer: 'Compact' })
+  const r = await $.prompt.submit({ text: '#opus go on', ...COMPOSER } as any)
+  expect(r.drop).toContain('compacted, then the prompt goes')
+  expect(seen.submitted).toEqual([])
+  await clock.settle()
+  expect(seen.compactions).toBe(1)
+  expect(seen.submitted).toEqual(['go on'])
+  expect(auto()).toMatchObject({ isCompacted: true, once: 'opus' })
+})
+
+test('a compaction refused puts the prompt back in the box', async ($, on) => {
+  const { seen, clock } = engine(on, { cache: COLD_BIG, answer: 'Compact', compactSkip: 'nothing to compact' })
+  await $.prompt.submit({ text: 'go on', ...COMPOSER } as any)
+  await clock.settle()
+  expect(seen.filled).toEqual(['go on'])
+  expect(seen.submitted).toEqual([])
+})
+
+// The swap itself only the engine answers: the kit refuses it, which puts the prompt back.
+test('New conversation clears the conversation once the prompt left its hook; refused, the prompt is back in the box', async ($, on) => {
+  const { seen, clock } = engine(on, { cache: COLD_BIG, answer: 'New conversation' })
+  const r = await $.prompt.submit({ text: 'go on', ...COMPOSER } as any)
+  expect(r.drop).toContain('a new conversation starts')
+  await clock.settle()
+  expect(seen.loads).toEqual([{ messages: [] }])
+  expect(seen.filled).toEqual(['go on'])
+  expect(seen.submitted).toEqual([])
+})
+
+test('a prompt sent from a phone is held and asked too', async ($, on) => {
+  const { seen } = engine(on, { cache: COLD_BIG, answer: 'Send anyway' })
+  await $.prompt.submit({ text: 'go on', origin: { kind: 'bridge' }, wait: false } as any)
+  expect(seen.questions).toHaveLength(1)
+  expect(seen.submitted).toEqual(['go on'])
+})
+
+test('a prompt typed over a warm cache is never held', async ($, on) => {
+  const { seen } = engine(on, { cache: WARM_BIG })
+  await $.prompt.submit({ text: 'typed', ...COMPOSER } as any)
+  expect(seen.questions).toHaveLength(0)
+  expect(seen.submitted).toEqual(['typed'])
+})
+
+test("a plugin's prompt is never held", async ($, on) => {
+  const { seen } = engine(on, { cache: COLD_BIG })
+  await $.prompt.submit({ text: 'sent', origin: { kind: 'plugin', name: 'x' }, wait: false } as any)
+  expect(seen.questions).toHaveLength(0)
+  expect(seen.submitted).toEqual(['sent'])
+})
+
+const OPUS_PICK = { model: 'opus', effort: 'high', reason: 'design' }
+
+test('a prompt calling for a stronger model on a warm, large context is held, and asked which model runs it', async ($, on) => {
+  const { seen } = engine(on, { cache: WARM_BIG, auto: { lastModel: 'claude-haiku-5-5' }, pick: OPUS_PICK, answer: null })
+  const r = await $.prompt.submit({ text: 'now design the cache layer', ...COMPOSER } as any)
+  expect(seen.questions[0]?.question).toContain('This looks like work for Opus.')
+  expect(seen.questions[0]?.options).toEqual(['Compact, then Opus', 'New conversation', 'Switch to Opus', 'Keep Haiku 5.5'])
+  expect(r.drop).toBeDefined()
+  expect(seen.submitted).toEqual([])
+})
+
+test('Switch lets the held prompt through on the wanted model once, without pinning it', async ($, on) => {
+  const { seen, auto } = engine(on, { cache: WARM_BIG, auto: { lastModel: 'claude-sonnet-5-5' }, pick: OPUS_PICK, answer: 'Switch to Opus' })
+  await $.prompt.submit({ text: 'now design the cache layer', ...COMPOSER } as any)
+  expect(seen.submitted).toEqual(['now design the cache layer'])
+  await $.turn.start({ text: 'now design the cache layer', turnId: 't1' })
+  await request($, { turnId: 't1', index: 0, model: 'claude-sonnet-5-5', effort: 'low' })
+  // Asked again for the model that will run.
+  expect(seen.asks).toHaveLength(2)
+  expect(seen.asks[1]).toContain('model chosen by the user: opus')
+  expect(seen.steps[0]).toMatchObject({ model: 'opus', effort: 'high' })
+  expect(auto().pin).toBeNull()
+})
+
+test('Keep lets the held prompt through on the running model and does not propose that model again', async ($, on) => {
+  const { seen, auto } = engine(on, { cache: WARM_BIG, auto: { lastModel: 'claude-haiku-5-5' }, pick: OPUS_PICK, answer: 'Keep Haiku 5.5' })
+  await $.prompt.submit({ text: 'now design the cache layer', ...COMPOSER } as any)
+  expect(seen.submitted).toEqual(['now design the cache layer'])
+  expect(auto().declined).toBe('opus')
+  await $.prompt.submit({ text: 'and the eviction policy', ...COMPOSER } as any)
+  expect(seen.questions).toHaveLength(1)
+  expect(seen.submitted).toEqual(['now design the cache layer', 'and the eviction policy'])
+})
+
+test('kept, the running model stays even when the cache went cold while the question was open', async ($, on) => {
+  let setCache: (c: Cache) => void = () => undefined
+  const e = engine(on, {
+    cache: WARM_BIG,
+    auto: { lastModel: 'claude-haiku-5-5' },
+    pick: OPUS_PICK,
+    answer: () => (setCache(COLD_BIG), 'Keep Haiku 5.5'),
+  })
+  setCache = e.setCache
+  await $.prompt.submit({ text: 'now design the cache layer', ...COMPOSER } as any)
+  await $.turn.start({ text: 'now design the cache layer', turnId: 't1' })
+  await request($, { turnId: 't1', index: 0, model: 'claude-haiku-5-5', effort: 'low' })
+  expect(e.seen.steps[0]).toMatchObject({ model: 'claude-haiku-5-5', effort: 'high' })
+})
+
+test('a prompt typed while another waits on its question joins it, and they go on together', async ($, on) => {
+  let answer: (label: string) => void = () => undefined
+  const asked = new Promise<void>(opened => {
+    engine(on, {
+      cache: COLD_BIG,
+      answer: () =>
+        new Promise<string>(resolve => {
+          answer = resolve
+          opened()
+        }),
+    })
+  })
+  const first = $.prompt.submit({ text: 'design it', ...COMPOSER } as any)
+  await asked
+  const second = await $.prompt.submit({ text: 'with tests', origin: { kind: 'bridge' }, wait: false } as any)
+  expect(second.drop).toContain('joined')
+  answer('Send anyway')
+  expect((await first).text).toBe('design it\n\nwith tests')
+})
+
+test('a Switch whose prompt is dropped further down does not carry its model to the next prompt', async ($, on) => {
+  const { auto } = engine(on, { cache: WARM_BIG, auto: { lastModel: 'claude-haiku-5-5' }, pick: OPUS_PICK, answer: 'Switch to Opus', dropPrompts: true })
+  await $.prompt.submit({ text: 'now design the cache layer', ...COMPOSER } as any)
+  expect(auto().once).toBeNull()
+})
+
+test('a pinned model is never proposed a change', async ($, on) => {
+  const { seen } = engine(on, { cache: WARM_BIG, auto: { lastModel: 'claude-haiku-5-5', pin: 'haiku' }, pick: OPUS_PICK })
+  await $.prompt.submit({ text: 'now design the cache layer', ...COMPOSER } as any)
+  expect(seen.submitted).toEqual(['now design the cache layer'])
+  expect(seen.asks).toHaveLength(0)
+  expect(seen.questions).toHaveLength(0)
+})
+
+// ---- Compaction, from the event or from the count of messages ----
+
+test('a compaction of the main conversation lets the next turn switch model; a precompute or a subagent one does not', async ($, on) => {
+  const { auto } = engine(on, {})
+  await $.session.compact({ trigger: 'precompute', messages: SUMMARY } as any)
+  await $.session.compact({ trigger: 'auto', agentId: 'a1', messages: SUMMARY } as any)
+  expect(auto().isCompacted).toBe(false)
+  await $.session.compact({ trigger: 'auto', messages: SUMMARY } as any)
+  expect(auto().isCompacted).toBe(true)
+})
+
+test('without the event, a drop in the main thread messages counts as a compaction, once', async ($, on) => {
+  const { auto, setMessages } = engine(on, { cache: WARM_BIG, messages: 3, auto: { apiMessages: 40 } })
+  await $.prompt.submit({ text: 'go on', ...COMPOSER } as any)
+  expect(auto()).toMatchObject({ isCompacted: true, apiMessages: 3 })
+  await $.turn.start({ text: 'go on', turnId: 't1' })
+  await request($, { turnId: 't1', index: 0 })
+  // The pick ran on the cheap switch; the count stays, so nothing marks it again.
+  expect(auto().isCompacted).toBe(false)
+  setMessages(5)
+  await $.turn.start({ text: '', turnId: 't2' })
+  expect(auto().isCompacted).toBe(false)
+})
+
+test('after the event, the fallback does not take the same compaction again', async ($, on) => {
+  const { auto, setMessages } = engine(on, { messages: 40 })
+  await $.prompt.submit({ text: 'go on', ...COMPOSER } as any)
+  expect(auto().apiMessages).toBe(40)
+  await $.session.compact({ trigger: 'manual', messages: SUMMARY } as any)
+  setMessages(2)
+  await $.turn.start({ text: 'go on', turnId: 't1' })
+  expect(auto()).toMatchObject({ isCompacted: true, apiMessages: 2 })
+  await request($, { turnId: 't1', index: 0 })
+  expect(auto().isCompacted).toBe(false)
+  await $.prompt.submit({ text: 'and then', ...COMPOSER } as any)
+  expect(auto().isCompacted).toBe(false)
+})
+
+// ---- Subagents: picked by the classifier, else kept with what chose their model ----
+
+// A subagent spawned from main on Opus, then its first request.
+const subagent = async ($: any, model: string, more: object = {}) => {
+  await $.agent.spawn({ prompt: 'Find every caller of drawBand', description: 'find callers', subagentType: 'Explore', model: 'opus', parentModel: 'claude-opus-5-5', fork: false, ...more } as any)
+  await $.turn.start({ text: 'Find every caller of drawBand', turnId: 's1', agentId: 'a1' })
+  await request($, { turnId: 's1', index: 0, model, agentId: 'a1' })
+}
+
+test('a subagent with no model or effort of its own runs on what the classifier picks for its brief, recorded with its reason', async ($, on) => {
+  const { seen, auto } = engine(on, { pick: { model: 'haiku', effort: 'medium', reason: 'search' } })
+  await subagent($, 'claude-opus-5-5')
+  // The model the call named is the main thread's, taken off for the classifier's.
+  expect(seen.spawns[0].model).toBeUndefined()
+  expect(seen.asks[0]).toContain('Find every caller of drawBand')
+  expect(seen.steps[0]).toMatchObject({ agentId: 'a1', model: 'haiku', effort: 'medium' })
+  expect(auto().agents).toEqual([{ id: 'a1', description: 'find callers', subagentType: 'Explore', model: 'haiku', effort: 'medium', source: 'classifier', reason: 'search', at: NOW }])
+})
+
+test('a subagent keeps the model and effort its definition sets, and says so', async ($, on) => {
+  const { seen, auto } = engine(on, { pick: { model: 'sonnet', effort: 'low', reason: 'search' }, agent: { model: 'claude-haiku-5-5', effort: 'high' } })
+  await subagent($, 'claude-haiku-5-5')
+  expect(seen.steps[0]).toMatchObject({ agentId: 'a1', model: 'claude-haiku-5-5', effort: 'high' })
+  expect(auto().agents[0]).toMatchObject({ model: 'claude-haiku-5-5', effort: 'high', source: 'definition', reason: "its definition's own; its effort its definition's" })
+})
+
+test("a subagent the classifier gives no pick for runs on the call's model, and says so", async ($, on) => {
+  const { seen, auto } = engine(on, { pick: null })
+  await subagent($, 'claude-opus-5-5')
+  expect(seen.steps[0]).toMatchObject({ model: 'opus' })
+  expect(auto().agents[0]).toMatchObject({ source: 'call', reason: "the call's: the classifier gave no pick" })
+})
+
+test("a workflow's agent keeps what its author chose: no classifier, recorded as the workflow's", async ($, on) => {
+  const { seen, auto } = engine(on, { spawned: 'claude-sonnet-5-5' })
+  await subagent($, 'claude-sonnet-5-5', { model: 'sonnet', workflow: { runId: 'wf_1', agentIndex: 1 } })
+  expect(seen.asks).toHaveLength(0)
+  expect(seen.spawns[0].model).toBe('sonnet')
+  expect(seen.steps[0]).toMatchObject({ model: 'claude-sonnet-5-5', effort: 'high' })
+  expect(auto().agents).toEqual([{ id: 'a1', description: 'find callers', subagentType: 'Explore', model: 'claude-sonnet-5-5', effort: 'high', source: 'workflow', reason: 'chosen by the workflow', at: NOW }])
+})
+
+test('a teammate keeps the model its call named, and a resumed run keeps its record', async ($, on) => {
+  const { seen, auto } = engine(on, {})
+  await subagent($, 'claude-opus-5-5', { isTeammate: true })
+  expect(seen.asks).toHaveLength(0)
+  expect(auto().agents[0]).toMatchObject({ source: 'call', reason: "the call's" })
+  await $.agent.spawn({ prompt: 'go on', description: 'later', subagentType: 'Explore', parentModel: 'claude-opus-5-5', fork: false, resume: { agentId: 'a1' } } as any)
+  expect(seen.asks).toHaveLength(0)
+  expect(auto().agents).toHaveLength(1)
+  expect(auto().agents[0]).toMatchObject({ description: 'find callers', source: 'call' })
+})
+
+// ---- The noun, the command, the conversation, the band row ----
+
+// Another mod, which asks for another pick through the noun.
+const caller: Plugin = {
+  name: 'caller',
+  register: on => {
+    on('command.run', { command: 'ask-again' }, async $ => ({ text: String(await $.autoModel.askAgain()) }))
+  },
+}
+
+test('$.autoModel.askAgain() has the classifier read the last prompt again, in place of its decision', { plugins: [caller] }, async ($, on) => {
+  const opts: Options = { cache: SMALL }
+  const { seen, auto } = engine(on, opts)
+  expect((await $.command.run({ command: 'ask-again', args: '' } as any)).text).toBe('false')
+  await mainTurn($, 'where is parsePrefix defined?')
+  opts.pick = OPUS_PICK
+  expect((await $.command.run({ command: 'ask-again', args: '' } as any)).text).toBe('true')
+  expect(seen.asks).toHaveLength(2)
+  expect(seen.asks[1]).toContain('where is parsePrefix defined?')
+  expect(auto().history.map(d => d.wanted)).toEqual(['opus'])
+  // The turn's next request goes out with it.
+  await request($, { turnId: 't1', index: 1 })
+  expect(seen.steps[1]).toMatchObject({ model: 'opus', effort: 'high' })
+})
+
+test('an unknown model typed in /config is refused with the valid names', async ($, on) => {
+  engine(on, {})
+  on('config.set', (_: any, e: any) => ({ value: e.value }))
+  const r = await $.config.set({ key: 'auto-model.excludedModels', value: ['fable', 'gpt'] } as any)
+  expect(r.deny).toContain('Valid names: haiku, sonnet, opus, fable.')
+})
+
+test('/auto-model pins a model, auto unpins it, why says why, and alone it prints the state', async ($, on) => {
+  const { auto } = engine(on, { cache: SMALL })
+  const pinned = await $.command.run({ command: 'auto-model', args: 'sonnet' } as any)
+  expect(pinned.text).toContain('pinned to Sonnet')
+  expect(auto().pin).toBe('sonnet')
+  await $.command.run({ command: 'auto-model', args: 'auto' } as any)
+  expect(auto().pin).toBeNull()
+  const why = await $.command.run({ command: 'auto-model', args: 'why' } as any)
+  expect(why.text).toContain('Excluded: fable')
+  expect(auto().isWhyOpen).toBe(true)
+  await mainTurn($, 'where is parsePrefix defined?')
+  const status = await $.command.run({ command: 'auto-model', args: '' } as any)
+  expect(status.text).toContain('Main thread\nSonnet · low')
+  expect(status.text).toContain('Latest decisions, oldest first\n  sonnet low (medium, auto): a lookup')
+})
+
+// The kit raises no swap (session.load), whose id only the engine answers: a start on another conversation enters it the same way.
+test('another conversation starts over, the pin kept; a reload on the same keeps it', async ($, on) => {
+  const { auto, setSession } = engine(on, { auto: { pin: 'opus', history: [past(0)], lastAnswer: 'done' } })
+  await $.session.start({ cwd: '/work', surface: 'terminal', isInteractive: true } as any)
+  expect(auto().history).toHaveLength(1)
+  setSession('s2')
+  await $.session.start({ cwd: '/work', surface: 'terminal', isInteractive: true } as any)
+  expect(auto()).toMatchObject({ session: 's2', pin: 'opus', history: [], lastAnswer: '' })
+})
+
+const band = {
+  plugin: 'auto-model',
+  component: 'AbovePrompt',
+  surface: 'terminal',
+  props: { hasSurvey: false, isCollapsed: false, isWorking: false, maxRows: 30, bodyColumns: 120, scroll: { offset: 0, bodyRows: 30 }, view: {} },
+} as any
+
+test('the band row shows the pill with its source mark, and a click opens why', async ($, on) => {
+  const { auto } = engine(on, { cache: SMALL, auto: { pin: 'sonnet' } })
+  await mainTurn($, 'where is parsePrefix defined?')
+  const b = await $.ui.mount(band)
+  expect((await b.find({ type: 'Button', key: 'auto-model-why' } as any))?.text).toContain('Sonnet · low')
+  expect(JSON.stringify(await b.drawn())).toContain('⚑ pinned')
+  await b.press({ key: 'auto-model-why' } as any)
+  expect(auto().isWhyOpen).toBe(true)
+  await b.unmount()
+  const open = await $.ui.mount(band)
+  expect(JSON.stringify(await open.drawn())).toContain('Why this model')
+  await open.press({ key: 'why-close' } as any)
+  expect(auto().isWhyOpen).toBe(false)
+  await open.unmount()
+})
+
+test("with a subagent's transcript open, the row is that subagent's: its model, effort and why", async ($, on) => {
+  engine(on, { pick: { model: 'haiku', effort: 'medium', reason: 'search across files' }, auto: { isWhyOpen: true } })
+  await subagent($, 'claude-opus-5-5')
+  const b = await $.ui.mount({ ...band, props: { ...band.props, view: { agentId: 'a1' } } })
+  expect((await b.find({ type: 'Button', key: 'auto-model-why' } as any))?.text).toContain('Haiku · medium')
+  expect(JSON.stringify(await b.drawn())).toContain('search across files')
+  await b.unmount()
+})

@@ -1,0 +1,636 @@
+// Auto-model's rules, pure so the tests pin each one: which models and
+// efforts exist, how a prompt's `#<model>` prefix and the person's
+// exclusions read, when the main thread may change model, when a prompt is
+// held and what the person is asked then, what the classifier is told and
+// answers (a typed decision: size, model, feasibility, effort), the history
+// kept of it, and what is kept of each subagent.
+
+import type {
+  AutoModelAgent,
+  AutoModelAgentSource,
+  AutoModelState,
+  AutoModelDecision,
+  AutoModelEffort,
+  AutoModelFamily,
+  AutoModelFeasibility,
+  AutoModelPick,
+  AutoModelSize,
+  AutoModelSource,
+} from '../types'
+
+export type ModelName = AutoModelFamily
+export type Effort = AutoModelEffort
+export type WorkSize = AutoModelSize
+export type Feasibility = AutoModelFeasibility
+export type ModelSource = AutoModelSource
+export type Pick = AutoModelPick
+export type Decision = AutoModelDecision
+
+export const MODELS: readonly ModelName[] = ['haiku', 'sonnet', 'opus', 'fable']
+export const EFFORTS: readonly Effort[] = ['low', 'medium', 'high', 'xhigh', 'max']
+export const SIZES: readonly WorkSize[] = ['small', 'medium', 'large']
+export const FEASIBILITIES: readonly Feasibility[] = ['switch', 'keep', 'new']
+
+/** Past this much context, a model switch re-reads too much to pay for itself. */
+export const SWITCH_CONTEXT_LIMIT = 40_000
+
+/** How much of the previous answer the classifier reads, so that "ok go ahead" is understood. */
+export const ANSWER_TAIL = 1500
+/** How much of a prompt or a brief the classifier reads. */
+export const PROMPT_HEAD = 6000
+
+export const isModel = (s: unknown): s is ModelName => typeof s === 'string' && (MODELS as readonly string[]).includes(s)
+export const isEffort = (s: unknown): s is Effort => typeof s === 'string' && (EFFORTS as readonly string[]).includes(s)
+export const isSize = (s: unknown): s is WorkSize => typeof s === 'string' && (SIZES as readonly string[]).includes(s)
+export const isFeasibility = (s: unknown): s is Feasibility => typeof s === 'string' && (FEASIBILITIES as readonly string[]).includes(s)
+
+/** The family of a model alias or id (`claude-opus-5-5` is `opus`); null for none of the four. */
+export const familyOf = (model: string | null | undefined): ModelName | null =>
+  (model && MODELS.find(m => model.toLowerCase().includes(m))) || null
+
+/** `#opus fix it` names the model for this prompt alone: the model and the text without it. */
+export const parsePrefix = (text: string): { model: ModelName | null; text: string } => {
+  const m = /^\s*#(haiku|sonnet|opus|fable)\b[ \t]*\n?/i.exec(text)
+  if (!m) return { model: null, text }
+  return { model: m[1]!.toLowerCase() as ModelName, text: text.slice(m[0].length) }
+}
+
+/** The exclusions as stored (a list, or comma-separated text): the valid names, and those that are not. */
+export const parseExcluded = (value: unknown): { valid: ModelName[]; invalid: string[] } => {
+  const items = (Array.isArray(value) ? value : typeof value === 'string' ? value.split(',') : [])
+    .map(s => String(s).trim().toLowerCase())
+    .filter(Boolean)
+  return {
+    valid: MODELS.filter(m => items.includes(m)),
+    invalid: [...new Set(items.filter(s => !isModel(s)))],
+  }
+}
+
+/** Why an exclusion list cannot be stored, or null when it can. */
+export const excludedRefusal = (value: unknown): string | null => {
+  const { valid, invalid } = parseExcluded(value)
+  if (invalid.length > 0) return `Unknown model${invalid.length > 1 ? 's' : ''}: ${invalid.join(', ')}. Valid names: ${MODELS.join(', ')}.`
+  if (valid.length === MODELS.length) return 'At least one model must stay open to the classifier.'
+  return null
+}
+
+/** The models the classifier may pick. */
+export const allowedModels = (excluded: readonly ModelName[]): ModelName[] => {
+  const open = MODELS.filter(m => !excluded.includes(m))
+  return open.length > 0 ? open : [...MODELS]
+}
+
+/** A pick on an excluded model moves to the next stronger allowed one, else the next weaker. */
+export const nearestAllowed = (model: ModelName, allowed: readonly ModelName[]): ModelName => {
+  if (allowed.includes(model)) return model
+  const at = MODELS.indexOf(model)
+  return (
+    MODELS.slice(at + 1).find(m => allowed.includes(m)) ??
+    [...MODELS.slice(0, at)].reverse().find(m => allowed.includes(m)) ??
+    model
+  )
+}
+
+/** What the session knows of its main thread's prompt cache, from the engine's usage figures. */
+export type CacheFacts = {
+  /** The cache has expired, or the last response cached nothing; false before the first response, which has none to lose. */
+  isCold: boolean
+  /** Tokens of context the last response was answered over, which the next request carries again. */
+  ctxTokens: number | null
+  now: number
+}
+
+/** The engine's usage figures (`$.session.usage()`) as the rules read them. */
+export const cacheFacts = (
+  usage: { context: { tokens?: number }; promptCache?: { isWarm: boolean } },
+  now: number,
+): CacheFacts => ({
+  isCold: usage.promptCache !== undefined && !usage.promptCache.isWarm,
+  ctxTokens: usage.context.tokens ?? null,
+  now,
+})
+
+/**
+ * Whether the main thread may change model now: each model has its own cache,
+ * so a switch writes the whole context again. Cheap only with the cache cold,
+ * the context small, or just after a compaction.
+ */
+export const canSwitchModel = (c: CacheFacts, isCompacted: boolean): boolean =>
+  isCompacted || c.isCold || (c.ctxTokens ?? 0) < SWITCH_CONTEXT_LIMIT
+
+const thousands = (tokens: number) => `${Math.round(tokens / 1000)}k`
+
+/** Why the main thread may not change model now, in the words shown to the person; null when it may. */
+export const switchRefusal = (c: CacheFacts, isCompacted: boolean): string | null =>
+  canSwitchModel(c, isCompacted) ? null : `${thousands(c.ctxTokens ?? 0)} tokens in context, over the ${thousands(SWITCH_CONTEXT_LIMIT)} a switch allows`
+
+/**
+ * The main thread's model for a turn. A pin or a prefix is the person's
+ * choice and always applies; the classifier's applies when the switch is
+ * cheap, else the model the cache is warm on stays.
+ */
+export const turnModel = (
+  current: string,
+  wanted: { model: ModelName; source: ModelSource } | null,
+  canSwitch: boolean,
+): { model: string; source: ModelSource; isHeld: boolean } => {
+  if (wanted === null) return { model: current, source: 'auto', isHeld: false }
+  // Same family: the exact model stays (`claude-opus-5-5[1m]` keeps its window).
+  if (familyOf(current) === wanted.model) return { model: current, source: wanted.source, isHeld: false }
+  if (wanted.source !== 'auto' || canSwitch) return { model: wanted.model, source: wanted.source, isHeld: false }
+  return { model: current, source: 'auto', isHeld: true }
+}
+
+type Submitted = {
+  command?: unknown
+  isMeta?: true
+  attachments?: readonly unknown[]
+  turnId?: string
+  wait?: boolean
+  origin?: { kind: string }
+}
+
+// The person's own gestures: Enter at the terminal, or a message through
+// Remote Control, which a held prompt's question reaches as well.
+const isPerson = (e: Submitted) => (e.origin?.kind === 'composer' || e.origin?.kind === 'bridge') && !e.command && !e.isMeta
+
+/** Whether a submitted prompt is the person's own text, which a `#<model>` prefix may open. */
+export const isPersonPrompt = (e: Submitted): boolean => isPerson(e) && e.turnId === undefined
+
+/** Whether a submitted prompt is the person's own text typed while a turn runs, delivered into that turn: not one queued to wait for the next. */
+export const isMidTurnPrompt = (e: Submitted): boolean => isPerson(e) && e.turnId !== undefined && !e.wait
+
+/** Whether a submitted prompt is one the guard may hold and ask about: the person's, without an image. */
+export const isTypedPrompt = (e: Submitted): boolean => isPersonPrompt(e) && !e.attachments?.length
+
+/** Whether a typed prompt is held for a cold cache: only when there is a context worth asking about. */
+export const shouldHold = (c: CacheFacts): boolean => c.isCold && (c.ctxTokens ?? 0) >= SWITCH_CONTEXT_LIMIT
+
+/** The texts of API messages, in order: a string content, or its text blocks. */
+export const messageTexts = (messages: readonly unknown[]): string[] =>
+  messages.flatMap(m => {
+    const content = (m as { content?: unknown })?.content
+    if (typeof content === 'string') return [content]
+    if (!Array.isArray(content)) return []
+    return content.flatMap(b => (b && typeof b === 'object' && typeof (b as { text?: unknown }).text === 'string' ? [(b as { text: string }).text] : []))
+  })
+
+// The engine's reminder while plan mode is on (with every prompt at first,
+// then now and then), and its note once plan mode has ended.
+const PLAN_ON = /<system-reminder>\s*Plan mode is (still )?active/i
+const PLAN_OFF = /exited plan mode/i
+
+/** Whether plan mode is on after these texts, read in order from what was known. */
+export const planModeAfter = (texts: readonly string[], isOn: boolean): boolean =>
+  texts.reduce((on, t) => (PLAN_OFF.test(t) ? false : PLAN_ON.test(t) ? true : on), isOn)
+
+/**
+ * A topic of the conversation as the topics mod keeps it in its register
+ * (`{ plugin: 'topics', key: 'register' }`), reduced to what this mod reads:
+ * where it stands, what remains and what was done, and the level that
+ * remaining work calls for, which falls as the work nears its end.
+ */
+export type TopicView = {
+  label: string
+  state: 'active' | 'awaiting' | 'waiting' | 'done'
+  history: string[]
+  next: string[]
+  model: ModelName
+  effort: Effort
+  waitingOn?: string
+  updatedAt: number
+}
+
+const TOPIC_STATES: readonly TopicView['state'][] = ['active', 'awaiting', 'waiting', 'done']
+const isStrings = (v: unknown): v is string[] => Array.isArray(v) && v.every(x => typeof x === 'string')
+
+/** The topics mod's register as read off its state: each topic that fits, the others left out; none for anything else. */
+export const topicsFrom = (value: unknown): TopicView[] => {
+  if (!Array.isArray(value)) return []
+  return value.flatMap(v => {
+    const t = (v ?? {}) as Record<string, unknown>
+    const state = TOPIC_STATES.find(s => s === t.state)
+    const model = familyOf(typeof t.model === 'string' ? t.model : null)
+    if (typeof t.label !== 'string' || !state || !model || !isEffort(t.effort) || !isStrings(t.history) || !isStrings(t.next) || typeof t.updatedAt !== 'number') return []
+    return [{ label: t.label, state, history: t.history, next: t.next, model, effort: t.effort, ...(typeof t.waitingOn === 'string' ? { waitingOn: t.waitingOn } : {}), updatedAt: t.updatedAt }]
+  })
+}
+
+export const isOpen = (t: { state: TopicView['state'] }) => t.state !== 'done'
+
+/** How many done topics the classifier reads beside the open ones, the latest. */
+export const DONE_READ = 3
+/** How many consecutive weaker picks propose a cheaper model. */
+export const DOWN_STREAK = 5
+
+/** The rank of a model's family, weakest first; -1 for none of the four. */
+export const tierOf = (model: string | null | undefined): number => {
+  const f = familyOf(model)
+  return f === null ? -1 : MODELS.indexOf(f)
+}
+
+/** The remaining work in one line, for the classifier. */
+export const remainingOf = (t: { next: readonly string[] }) => t.next.join('; ')
+
+/** What the classifier reads of the register: the latest done topics, then the open ones. */
+export const topicsForClassifier = (topics: readonly TopicView[]): TopicView[] => {
+  const done = topics.filter(t => !isOpen(t)).sort((a, b) => a.updatedAt - b.updatedAt).slice(-DONE_READ)
+  return [...done, ...topics.filter(isOpen)]
+}
+
+/**
+ * Whether a pick the warm cache would not let through is worth asking the
+ * person about. Up: a stronger model. Down: the last DOWN_STREAK picks, this
+ * one included, all weaker than the model that runs, with no open topic
+ * whose remaining work calls for its level or above. The model the person
+ * kept last time is not asked again. An open topic the main thread forgot to
+ * close holds the downward proposal back for good. Without the topics mod,
+ * the streak alone decides.
+ */
+export const shiftOf = (a: {
+  current: string
+  pick: ModelName
+  recent: readonly ModelName[]
+  topics: readonly TopicView[]
+  declined: string | null
+}): 'up' | 'down' | null => {
+  const now = tierOf(a.current)
+  const want = MODELS.indexOf(a.pick)
+  if (now < 0 || want === now || a.pick === a.declined) return null
+  if (want > now) return 'up'
+  const streak = [...a.recent.slice(-(DOWN_STREAK - 1)), a.pick]
+  if (streak.length < DOWN_STREAK || streak.some(m => MODELS.indexOf(m) >= now)) return null
+  return a.topics.some(t => isOpen(t) && MODELS.indexOf(t.model) >= now) ? null : 'down'
+}
+
+/** A prompt typed during a running turn never lowers that turn: the higher model and effort of the two. */
+export const raisePick = (pick: Pick, running: { model: string; effort: string | null }): Pick => {
+  const model = tierOf(running.model) > MODELS.indexOf(pick.model) ? familyOf(running.model)! : pick.model
+  const effort = isEffort(running.effort) && EFFORTS.indexOf(running.effort) > EFFORTS.indexOf(pick.effort) ? running.effort : pick.effort
+  return { ...pick, model, effort }
+}
+
+/** What the classifier reads beside the guide, as one user message. */
+export type Ask =
+  | {
+      kind: 'prompt'
+      text: string
+      previousAnswer: string
+      currentModel: string | null
+      lastPick: Pick | null
+      isPlanMode: boolean
+      ctxTokens: number | null
+      isCacheCold: boolean
+      canSwitchModel: boolean
+      /** The model the person chose (a pin, a `#` prefix): the turn runs on it whatever the classifier names. */
+      chosen: ModelName | null
+      lastTurn: { edits: number; tools: number } | null
+      /** The turn still running when the prompt was typed, with what it did so far; null between turns. */
+      runningTurn: { edits: number; tools: number } | null
+      /** The topics mod's register, as topicsForClassifier gives it; empty without the mod. */
+      topics: readonly TopicView[]
+      allowed: readonly ModelName[]
+    }
+  | { kind: 'subagent'; text: string; description: string; subagentType: string; isFork: boolean; allowed: readonly ModelName[] }
+
+const head = (s: string, n: number) => (s.length <= n ? s : `${s.slice(0, n)}\n[... cut]`)
+const attr = (s: string) => s.replace(/["<>\n]/g, ' ')
+
+export const askText = (a: Ask): string => {
+  if (a.kind === 'subagent') {
+    return [
+      `<request kind="subagent">`,
+      `<brief description="${attr(a.description)}" type="${attr(a.subagentType)}"${a.isFork ? ' fork="true"' : ''}>`,
+      head(a.text, PROMPT_HEAD),
+      `</brief>`,
+      `<allowed_models>${a.allowed.join(', ')}</allowed_models>`,
+      `</request>`,
+    ].join('\n')
+  }
+  const session = [
+    `current model: ${a.currentModel ?? 'unknown'}`,
+    `last pick: ${a.lastPick ? `${a.lastPick.model} ${a.lastPick.effort}` : 'none'}`,
+    `plan mode: ${a.isPlanMode ? 'on' : 'off'}`,
+    `context: ${a.ctxTokens === null ? 'unknown' : `${Math.round(a.ctxTokens / 1000)}k tokens`}`,
+    `prompt cache: ${a.isCacheCold ? 'cold' : 'warm'}`,
+    `model switch now: ${a.canSwitchModel ? 'allowed' : `not allowed, the context is over the ${thousands(SWITCH_CONTEXT_LIMIT)} tokens a switch allows${a.chosen ? '' : `: the turn runs on ${a.currentModel ?? 'the current model'}`}`}`,
+    ...(a.chosen ? [`model chosen by the user: ${a.chosen}, the turn runs on it whatever model you name`] : []),
+    `previous turn: ${a.lastTurn ? `${a.lastTurn.edits} file edits, ${a.lastTurn.tools} tool calls` : 'none'}`,
+    ...(a.runningTurn ? [`typed during a running turn: yes, ${a.runningTurn.edits} file edits and ${a.runningTurn.tools} tool calls so far`] : []),
+  ]
+  const topics = a.topics.map(t =>
+    [
+      `- [${t.state}${t.waitingOn ? `: ${t.waitingOn}` : ''}] ${t.label}`,
+      ...(t.next.length ? [`  remaining (${t.model} ${t.effort}): ${remainingOf(t)}`] : []),
+      `  done: ${t.history.slice(-3).join('; ') || 'nothing yet'}`,
+    ]
+      .join('\n')
+      .replaceAll('</topics>', '<\\/topics>'),
+  )
+  return [
+    `<request kind="prompt">`,
+    `<prompt>`,
+    head(a.text, PROMPT_HEAD) || '(empty: a continuation)',
+    `</prompt>`,
+    `<previous_answer_tail>`,
+    a.previousAnswer.slice(-ANSWER_TAIL) || '(none)',
+    `</previous_answer_tail>`,
+    `<topics>`,
+    ...(topics.length ? topics : ['(none recorded)']),
+    `</topics>`,
+    `<session>`,
+    ...session,
+    `</session>`,
+    `<allowed_models>${a.allowed.join(', ')}</allowed_models>`,
+    `</request>`,
+  ].join('\n')
+}
+
+/** The reply's shape, held by the provider's structured output where it can. Its fields come in the order the decision is made. */
+export const pickSchema = (allowed: readonly ModelName[]) => ({
+  type: 'object',
+  properties: {
+    size: { type: 'string', enum: [...SIZES] },
+    model: { type: 'string', enum: [...allowed] },
+    modelReason: { type: 'string' },
+    feasibility: { type: 'string', enum: [...FEASIBILITIES] },
+    effort: { type: 'string', enum: [...EFFORTS] },
+    effortReason: { type: 'string' },
+  },
+  required: ['size', 'model', 'modelReason', 'feasibility', 'effort', 'effortReason'],
+  additionalProperties: false,
+})
+
+const PICK_FIELDS = ['size', 'model', 'modelReason', 'feasibility', 'effort', 'effortReason'] as const
+type RawPick = Partial<Record<(typeof PICK_FIELDS)[number], unknown>>
+
+// The decision's own fields, read off a reply that did not parse: one
+// maxTokens cut short still names the ones it reached, in the schema's order.
+const leadingPick = (text: string): RawPick => {
+  const field = (name: string) =>
+    new RegExp(`^\\s*\\{\\s*(?:"[a-zA-Z]+"\\s*:\\s*"(?:[^"\\\\]|\\\\.)*"\\s*,\\s*)*?"${name}"\\s*:\\s*"((?:[^"\\\\]|\\\\.)*)"`).exec(text)?.[1]?.replace(/\\(.)/g, '$1')
+  return Object.fromEntries(PICK_FIELDS.map(name => [name, field(name)]))
+}
+
+const REASON_MAX = 300
+
+/**
+ * The classifier's reply as a decision held to the contract and to the
+ * allowed models; null when a field of it does not read. A reply cut short
+ * inside its last reason still gives the decision it holds.
+ */
+export const parsePick = (text: string, allowed: readonly ModelName[]): Pick | null => {
+  let v: RawPick
+  try {
+    v = JSON.parse(/\{[\s\S]*\}/.exec(text)?.[0] ?? '')
+  } catch {
+    v = leadingPick(text)
+  }
+  if (!v || typeof v !== 'object') return null
+  const model = typeof v.model === 'string' ? familyOf(v.model) : null
+  if (!isSize(v.size) || !model || !isFeasibility(v.feasibility) || !isEffort(v.effort)) return null
+  const reason = (r: unknown) => (typeof r === 'string' ? r.slice(0, REASON_MAX) : '')
+  return {
+    size: v.size,
+    model: nearestAllowed(model, allowed),
+    modelReason: reason(v.modelReason),
+    feasibility: v.feasibility,
+    effort: v.effort,
+    effortReason: reason(v.effortReason),
+  }
+}
+
+/** How many decisions the history keeps, the latest. */
+export const DECISIONS_KEEP = 20
+
+/**
+ * What the classifier's reply becomes once the turn's model is settled: the
+ * feasibility is the mod's to say, from the model that runs, and a model
+ * other than the one wanted comes with its reason. `refusal`: why a switch is
+ * not allowed (switchRefusal), null when it is.
+ */
+export const decisionOf = (a: {
+  at: number
+  pick: Pick
+  /** The turn's model, as turnModel gave it. */
+  turn: { model: string; source: ModelSource; isHeld: boolean }
+  refusal: string | null
+  tokens: number | null
+}): { pick: Pick; decision: Decision } => {
+  const { pick, turn } = a
+  const kept = familyOf(turn.model) ?? pick.model
+  const isWanted = kept === pick.model
+  const feasibility: Feasibility = isWanted ? 'switch' : turn.isHeld && pick.feasibility === 'new' ? 'new' : 'keep'
+  const heldReason = isWanted
+    ? null
+    : turn.source === 'pin'
+      ? 'the model is pinned'
+      : turn.source === 'once'
+        ? 'the prompt named its model'
+        : turn.isHeld
+          ? `${a.refusal ?? 'a switch would re-read the whole context'}${feasibility === 'new' ? `; a new conversation would start on ${modelLabel(pick.model)}` : ''}`
+          : 'the running model was kept over this pick'
+  return {
+    pick: { ...pick, feasibility },
+    decision: {
+      at: a.at,
+      size: pick.size,
+      wanted: pick.model,
+      kept,
+      heldReason,
+      effort: pick.effort,
+      modelReason: pick.modelReason,
+      effortReason: pick.effortReason,
+      source: turn.source,
+      tokens: a.tokens,
+    },
+  }
+}
+
+/** The history with one more decision, held to the latest DECISIONS_KEEP. `isReplacing`: it takes the place of the last one, made for the same prompt. */
+export const addDecision = (history: readonly Decision[], d: Decision, isReplacing = false): Decision[] =>
+  [...(isReplacing ? history.slice(0, -1) : history), d].slice(-DECISIONS_KEEP)
+
+/** The models the classifier wanted lately, oldest first, for the downward proposal (shiftOf). */
+export const wantedLately = (history: readonly Decision[]): ModelName[] => history.map(d => d.wanted)
+
+/** What holds the main thread's model now: the last decision, while the context keeps a model the classifier did not want. */
+export const heldNow = (applied: { isHeld: boolean } | null, history: readonly Decision[]): Decision | null => {
+  const last = history.at(-1)
+  return applied?.isHeld && last && last.heldReason !== null ? last : null
+}
+
+/** Haiku 5.5's list price up to 100K tokens of prompt, USD per million tokens. */
+const HAIKU_PRICE = { input: 0.1, output: 0.5, cacheWrite: 0.125, cacheRead: 0.01 }
+
+export type Usage = { input_tokens: number; output_tokens: number; cache_read_input_tokens: number; cache_creation_input_tokens: number }
+
+/** What one classifier call cost, at list price. */
+export const classifierCost = (u: Usage): number =>
+  (u.input_tokens * HAIKU_PRICE.input +
+    u.output_tokens * HAIKU_PRICE.output +
+    u.cache_creation_input_tokens * HAIKU_PRICE.cacheWrite +
+    u.cache_read_input_tokens * HAIKU_PRICE.cacheRead) /
+  1_000_000
+
+/** A model as the band names it: `Opus 5.5` from an id, `Opus` from an alias. */
+export const modelLabel = (model: string): string => {
+  const m = /claude-([a-z]+)-(\d+)-(\d+)/.exec(model)
+  const name = m?.[1] ?? model
+  const cap = `${name[0]?.toUpperCase() ?? ''}${name.slice(1)}`
+  return m ? `${cap} ${m[2]}.${m[3]}` : cap
+}
+
+/** A line of the reason below the pick: what it is about, and what it says. */
+export type WhyRow = { label: 'Size' | 'Effort' | 'Pinned' | 'Excluded' | 'Classifier'; value: string }
+
+/**
+ * The reason, as the band shows it: the model and effort that run (the header),
+ * the model wanted when the context kept another, the reason of the model
+ * picked, then the rows that qualify it: the size judged and the effort's reason first.
+ */
+export type WhyReport = {
+  /** The model that runs, labelled as the band names it; null before any turn. */
+  model: string | null
+  effort: string | null
+  /** `Wanted Sonnet 5.5, kept Haiku 5.5: …` when the context kept the model; null otherwise. */
+  picked: string | null
+  reason: string
+  guide: number | null
+  rows: WhyRow[]
+}
+
+/** The reason: what runs and why, the pin, the exclusions, the classifier's cost. */
+export const whyRows = (
+  s: {
+    pick: { model: string; effort: string; modelReason: string; effortReason?: string; size?: string; guide: number } | null
+    pin: string | null
+    applied: { model: string; effort: string | null; isHeld: boolean } | null
+    spent: { calls: number; failures: number; usd: number }
+    history?: readonly Decision[]
+  },
+  excluded: readonly string[],
+  excludedReason: string,
+): WhyReport => {
+  const rows: WhyRow[] = []
+  if (s.applied && s.pick?.size) rows.push({ label: 'Size', value: s.pick.size })
+  if (s.applied && s.pick?.effortReason) rows.push({ label: 'Effort', value: s.pick.effortReason })
+  if (s.pin) rows.push({ label: 'Pinned', value: `${modelLabel(s.pin)}, effort stays automatic, subagents stay classified` })
+  if (excluded.length > 0) rows.push({ label: 'Excluded', value: `${excluded.join(', ')}${excludedReason ? `, ${excludedReason}` : ''}` })
+  const { calls, failures, usd } = s.spent
+  rows.push({ label: 'Classifier', value: `${calls} call${calls === 1 ? '' : 's'}${failures ? `, ${failures} without a pick` : ''}, $${usd.toFixed(4)}` })
+  const running = s.applied
+  const pick = s.pick
+  if (!running) return { model: null, effort: null, picked: null, reason: 'No pick yet in this conversation', guide: null, rows }
+  const picked =
+    running.isHeld && pick
+      ? `Wanted ${modelLabel(pick.model)}, kept ${modelLabel(running.model)}: ${heldNow(running, s.history ?? [])?.heldReason ?? 'its cache is warm, a switch would re-read the whole context'}`
+      : null
+  return {
+    model: modelLabel(running.model),
+    effort: running.effort ?? pick?.effort ?? null,
+    picked,
+    reason: pick?.modelReason ?? '',
+    guide: pick?.guide ?? null,
+    rows,
+  }
+}
+
+/** The reason as lines of text, for `/auto-model why`. */
+export const whyText = (r: WhyReport): string => {
+  const lines = r.model ? [`${r.model} · ${r.effort}`] : []
+  if (r.picked) lines.push(r.picked)
+  if (r.reason) lines.push(r.model && r.guide !== null ? `${r.reason} (guide v${r.guide})` : r.reason)
+  return [...lines, ...r.rows.map(x => `${x.label}: ${x.value}`)].join('\n')
+}
+
+/** How many decisions and subagents `/auto-model` lists, the latest. */
+const LISTED = 5
+
+/** The state as text, for `/auto-model` with no argument: what the main thread runs on and why, its latest decisions, the latest subagents. */
+export const stateText = (s: AutoModelState, excluded: readonly string[], excludedReason: string): string => {
+  const decisions = s.history.slice(-LISTED).map(d => `  ${d.wanted}${d.kept === d.wanted ? '' : `, kept ${d.kept}`} ${d.effort} (${d.size}, ${d.source}): ${d.modelReason}`)
+  const agents = s.agents.slice(-LISTED).map(a => `  ${a.description} (${a.subagentType}): ${a.model ? modelLabel(a.model) : '?'}${a.effort ? ` · ${a.effort}` : ''}, ${a.source}: ${a.reason}`)
+  return [
+    `Main thread\n${whyText(whyRows(s, excluded, excludedReason))}`,
+    ...(decisions.length ? [`Latest decisions, oldest first\n${decisions.join('\n')}`] : []),
+    ...(agents.length ? [`Latest subagents, oldest first\n${agents.join('\n')}`] : []),
+  ].join('\n\n')
+}
+
+/** What the person may answer about a held prompt; a dismissed question puts the prompt back in the box. */
+export type HoldChoice = 'cancel' | 'new' | 'compact' | 'send' | 'switch' | 'keep'
+
+/** A typed prompt held: the context it would re-read, and with `shift`, the model the work calls for beside the one that runs on a warm cache. */
+export type Held = { tokens: number; shift?: { direction: 'up' | 'down'; want: ModelName; current: string } }
+
+/**
+ * What the person is asked about a held prompt: the question, its chip, and
+ * its choices with their labels, four at most (the dialog's own bound). A
+ * shift has no Cancel: dismissing the question, or typing anything else,
+ * puts the prompt back in the box, as Cancel does.
+ */
+export const holdAsk = (held: Held): { question: string; header: string; choices: [HoldChoice, string][] } => {
+  const k = Math.round(held.tokens / 1000)
+  const s = held.shift
+  if (!s) {
+    return {
+      question: `The prompt cache expired: sending now re-reads the whole context, ${k}k tokens. What should happen to this prompt?`,
+      header: 'Cold cache',
+      choices: [
+        ['cancel', 'Cancel'],
+        ['new', 'New conversation'],
+        ['compact', 'Compact'],
+        ['send', 'Send anyway'],
+      ],
+    }
+  }
+  const want = modelLabel(s.want)
+  const current = modelLabel(s.current)
+  const why = `${current} runs on a warm cache; switching now re-reads the whole context, ${k}k tokens.`
+  return {
+    question: `${s.direction === 'up' ? `This looks like work for ${want}.` : `${want} would do for what follows.`} ${why} Which should run this prompt?`,
+    header: 'Model',
+    choices: [
+      ['compact', `Compact, then ${want}`],
+      // Classified again there, from the prompt alone: no model is promised.
+      ['new', 'New conversation'],
+      ['switch', `Switch to ${want}`],
+      ['keep', `Keep ${current}`],
+    ],
+  }
+}
+
+/** The choice an answer names; anything else (text typed under Other) puts the prompt back. */
+export const holdChoiceOf = (answer: string | null, choices: readonly [HoldChoice, string][]): HoldChoice =>
+  choices.find(([, label]) => label === answer)?.[0] ?? 'cancel'
+
+/** How many subagents the state keeps, the latest. */
+export const AGENTS_KEEP = 30
+
+/** Who chose a subagent's model when the classifier did not. */
+export type UnpickedSource = Exclude<AutoModelAgentSource, 'classifier'>
+
+/** Why a subagent runs on its model when the classifier did not pick it, in words. */
+export const AGENT_REASONS: Record<UnpickedSource, string> = {
+  workflow: 'chosen by the workflow',
+  definition: "its definition's own",
+  call: "the call's",
+  parent: "its parent's",
+  resumed: 'kept from its earlier run',
+}
+
+/**
+ * Who chose the model of a subagent the classifier did not pick: the call
+ * that named one, else its definition when it runs on another family than its
+ * parent, else its parent's. A fork always runs on its parent's.
+ */
+export const unpickedSource = (a: { callModel?: string; model: string | null; parentModel: string; isFork: boolean }): 'call' | 'definition' | 'parent' =>
+  a.isFork ? 'parent' : a.callModel !== undefined ? 'call' : a.model !== null && familyOf(a.model) !== familyOf(a.parentModel) ? 'definition' : 'parent'
+
+/** The subagents with one more, or one changed in place (by its id), held to the latest AGENTS_KEEP. */
+export const putAgent = (agents: readonly AutoModelAgent[], agent: AutoModelAgent): AutoModelAgent[] => {
+  const at = agents.findIndex(a => a.id === agent.id)
+  if (at >= 0) return agents.map((a, i) => (i === at ? agent : a))
+  return [...agents, agent].slice(-AGENTS_KEEP)
+}
