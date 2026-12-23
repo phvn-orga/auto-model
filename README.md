@@ -1,2 +1,96 @@
-# claude-auto-model
-A Claude Code mod that picks the model and effort of each turn from the work at hand.
+# auto-model
+
+A Claude Code mod that picks the model and effort of each turn from the work at hand: the cheapest pair that will do the job well.
+
+For every prompt typed in the main conversation, and for every subagent the session starts, one short Haiku call reads the request and decides, in order: how big the work is, which model it calls for, whether the session can switch to it, and which effort to run it at. The model and effort then apply to that turn's requests.
+
+A subagent started by a workflow script keeps the models its author chose. The classifier only picks for the other subagents.
+
+## Install
+
+```sh
+claude plugin marketplace add phvn-orga/auto-model
+claude plugin install auto-model@auto-model
+```
+
+Install note: phvn-toolkit's own classifier must be off when this mod is installed (phvn-toolkit 0.32.0 or later). Two classifiers would fight over the same turn.
+
+Linux and Windows are both supported.
+
+## What it does
+
+- Picks the model (`haiku`, `sonnet`, `opus`, `fable`) and the effort (`low` to `max`) of each prompt, with a one-line reason for each.
+- Keeps the prompt cache in mind. Each model has its own cache, so a switch re-reads the whole context. The classifier's model choice applies only when the switch is cheap: the cache is cold, the context is under 40k tokens, or a compaction just happened. Otherwise the current model stays and only the effort moves.
+- Holds a typed prompt when the cache is cold and the context is large, and asks what to do with it (see below).
+- Proposes a new conversation when the work calls for a model the session cannot switch to and the gap is worth it.
+- Reads the topic register of the `topics` mod when it is installed, so a prompt that carries on an open topic is picked at that topic's level. It works without `topics`.
+- Draws one row above the prompt: the model and effort pill, a spinner while the classifier reads, and the reason once the pill is clicked. With a subagent's transcript open, the row shows that subagent's model and why.
+
+The classifier's guide is versioned. Each pick records the guide version that made it. The current guide (version 10) describes the 5.6 models.
+
+### Held prompts
+
+When the cache is cold and the context is large, or the classifier wants another model while a warm cache argues against switching, the prompt waits and the person is asked through `$.ui.ask`:
+
+| Choice | Effect |
+|---|---|
+| Cancel | The prompt goes back to the input box (from a phone, it is dropped and its text is returned in the answer). |
+| Send anyway / Keep | Runs on the current model. |
+| Switch | Runs on the model the work calls for. |
+| Compact | Compacts the conversation, then sends the prompt again. |
+| New conversation | Starts a new conversation, then sends the prompt again. |
+
+The engine refuses compact and load from `prompt.submit`, so "Compact" and "New conversation" drop the prompt and send it again once they ran. A prompt typed while the question is open joins it.
+
+## Usage
+
+### `#<model>` prefix
+
+Start a prompt with `#haiku`, `#sonnet`, `#opus` or `#fable` to name the model for that prompt alone. The effort stays the classifier's.
+
+```
+#opus why does this test fail only on CI?
+```
+
+### `/auto-model`
+
+| Argument | Effect |
+|---|---|
+| none | Shows the state: pin, exclusions, last pick, cost of the classifier. |
+| `auto` | Back to the classifier, removes the pin. |
+| `haiku`, `sonnet`, `opus`, `fable` | Pins the model for the session, from the next prompt. The effort stays automatic and subagents stay classified. |
+| `exclude` | Asks which models the classifier may never pick. |
+| `why` | Opens the reason of the last pick on the band row and prints it. |
+
+A pin or a `#` prefix can still name an excluded model.
+
+## Options
+
+Set them with `/config` or at install.
+
+| Option | Default | Description |
+|---|---|---|
+| `excludedModels` | `["fable"]` | Models the classifier never picks: `haiku`, `sonnet`, `opus`, `fable`. |
+| `excludedReason` | `too costly while the plan's usage runs high` | Shown by `/auto-model why`. |
+
+## What it publishes
+
+For other mods, such as an Orca companion:
+
+- Noun `$.autoModel`, with `askAgain(): Promise<boolean>`. The classifier reads the last prompt again with the session as it stands. During a turn, that turn's next requests go out with the new decision, never lowered. Between two turns, the next turn with no prompt takes it. It returns whether it asked: not while a pick is under way, nor before a first prompt.
+- State `{ plugin: 'auto-model', key: 'picker' }`: the pin, the `#` prefix, the last pick (size, model, effort, reasons, guide version), what the main thread runs on, the decision history, every subagent that ran (model, effort, who chose it and why), and what the classifier cost.
+
+The types are in `plugin/types/index.d.ts`.
+
+## Known limits
+
+- The classifier needs one Haiku call per prompt. Its cost is tracked in the state and shown by `/auto-model`.
+- "Compact" and "New conversation" in a held prompt drop the prompt and send it again; the original is not kept in the history.
+- The body of a linked issue or work item is no longer read by the classifier, only the prompt and the session facts.
+- Answering a held prompt from a phone through Remote Control has not been verified.
+- A resend that fails for a phone prompt is only reported in a toast, which the phone does not show.
+- The band row is drawn in the terminal only. Remote Control does not show it.
+
+## License
+
+MIT

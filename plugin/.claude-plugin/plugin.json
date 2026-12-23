@@ -1,0 +1,22 @@
+{
+  "name": "auto-model",
+  "version": "0.1.0",
+  "description": "Picks the model and effort of each prompt and each subagent: the cheapest that will do the work well, with one Haiku call.",
+  "license": "MIT",
+  "types": "./types/index.d.ts",
+  "userConfig": {
+    "excludedModels": {
+      "type": "string",
+      "multiple": true,
+      "title": "Excluded models",
+      "description": "Models the classifier never picks: haiku, sonnet, opus, fable. A pin or a # prefix can still name one.",
+      "default": ["fable"]
+    },
+    "excludedReason": {
+      "type": "string",
+      "title": "Why excluded",
+      "description": "Shown by /auto-model why.",
+      "default": "too costly while the plan's usage runs high"
+    }
+  }
+}
