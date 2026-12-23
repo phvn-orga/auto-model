@@ -17,7 +17,7 @@
 import { atom, read, update } from 'claude-code'
 import type { EngineInterface, PluginOptions } from 'claude-code'
 
-import type { AutoModelState } from '../types'
+import type { AutoModelAgent, AutoModelState } from '../types'
 import { GUIDE, GUIDE_VERSION } from './guide'
 import {
   AGENT_REASONS,
@@ -57,7 +57,7 @@ import {
   wantedLately,
   whyRows,
 } from './rules'
-import type { Ask, CacheFacts, Effort, Held, ModelName, ModelSource, Pick, TopicView, UnpickedSource } from './rules'
+import type { Ask, CacheFacts, Effort, Held, HoldChoice, ModelName, ModelSource, Pick, TopicView, UnpickedSource } from './rules'
 
 type $ = EngineInterface
 
@@ -82,7 +82,7 @@ export const EMPTY: AutoModelState = {
   isPlanMode: false,
   lastAnswer: '',
   lastTurn: null,
-  apiMessages: null,
+  headRow: null,
   history: [],
   agents: [],
   declined: null,
@@ -91,7 +91,8 @@ export const EMPTY: AutoModelState = {
 
 // Change the tag when AutoModelState's fields change: it declines what an
 // earlier version stored, which outlives a reload.
-const state = atom({ plugin: 'auto-model', key: 'picker' } as const, EMPTY, { shape: 'auto-model-1' })
+export const SHAPE = 'auto-model-2'
+const state = atom({ plugin: 'auto-model', key: 'picker' } as const, EMPTY, { shape: SHAPE })
 
 /** The state, for the band row: the engine reads an atom only in the file declaring it. */
 export function readState($: $) {
@@ -119,11 +120,24 @@ let turnText = ''
 // with no turn.start, so the turn's next request picks again for it.
 let midTurnText: string | null = null
 let turnCounts = { edits: 0, tools: 0 }
-// A subagent's pick, by its brief until its first turn names its id, then
-// what its requests go out with, settled at its first.
-// `callModel`: the model the Agent call named, which runs when the classifier
-// gives no pick. Twin briefs (one prompt, several agents) queue in spawn order.
-type Brief = { picking: Promise<Pick | null>; parentModel: string; isFork: boolean; callModel?: string }
+// A subagent as its spawn named it, by its brief until its first turn or the
+// spawn's answer gives its id, whichever comes first; then its record and,
+// for one the classifier reads, what its requests go out with, settled at its
+// first. `picking`: the classifier's pick for its brief; null for an agent it
+// does not classify (a workflow's, a teammate, a resumed run), whose `kept`
+// says what chose its model when the spawn tells. `callModel`: the model the
+// Agent call named, which runs when the classifier gives no pick. Twin briefs
+// (one prompt, several agents) queue in spawn order.
+type Brief = {
+  picking: Promise<Pick | null> | null
+  kept?: 'workflow' | 'resumed'
+  description: string
+  subagentType: string
+  at: number
+  parentModel: string
+  isFork: boolean
+  callModel?: string
+}
 const briefs = new Map<string, Brief[]>()
 const agentBriefs = new Map<string, Brief>()
 const agentSettings = new Map<string, Promise<{ model?: string; effort?: Effort }>>()
@@ -143,6 +157,9 @@ let scanned = 0
 let early: { text: string; pick: Pick | null; isPlanMode: boolean } | null = null
 // The held prompt while its question is open: one sent meanwhile joins it.
 let asking: { text: string } | null = null
+// The held prompt once the person answered, until its hook returns: a
+// failure in between must not send it against their choice (promptFailed).
+let answered: { text: string; origin: string | undefined } | null = null
 // What a pick asked again (askAgain) goes by, since it may land at any time.
 // Whether a main turn runs; how many times a turn started or picked, to which
 // a pick asked before gives way; the turn decisions and classifications in flight.
@@ -373,10 +390,13 @@ async function withPrefix($: $, e: any, next: any) {
   return r
 }
 
-// The prompt back in the box for the person to edit or send again, and out of the session.
-async function putBack($: $, text: string, why: string) {
+// A held prompt that does not go: back in the box for the person to edit or
+// send again. A phone cannot reach the terminal's box: the answer in the
+// prompt's place says it was not sent, with its text.
+async function backToBox($: $, text: string, origin: string | undefined, why: string) {
+  if (origin === 'bridge') return { drop: `${why} The prompt was not sent: ${text.length > 500 ? `${text.slice(0, 500)}…` : text}` }
   await $.prompt.fill({ text }).catch(() => undefined)
-  return { drop: why }
+  return { drop: `${why} The prompt is back in the box.` }
 }
 
 // A typed prompt held: the person is asked what to do with it, and the hook
@@ -392,22 +412,28 @@ async function hold($: $, e: any, next: any, held: Held) {
   try {
     answer = await $.ui.ask(q.question, { header: q.header, options: q.choices.map(([, label]) => label) })
   } catch {
-    // Dismissed: the prompt goes back to the box.
+    // Dismissed: as Cancel.
   } finally {
     asking = null
   }
-  const choice = holdChoiceOf(answer, q.choices)
-  const text = waiting.text
+  answered = { text: waiting.text, origin: e.origin?.kind }
+  const r = await afterAnswer($, e, next, held, holdChoiceOf(answer, q.choices), waiting.text)
+  answered = null
+  return r
+}
+
+// What the person chose for a held prompt, `text` as it stands with what joined it.
+async function afterAnswer($: $, e: any, next: any, held: Held, choice: HoldChoice, text: string) {
   // Back in the box, the prompt may be edited; joined, it is another prompt;
   // sent again after a compaction or in a new conversation, it is classified
   // at its turn with what that changed: each is classified again.
   if (text !== e.text || !['switch', 'keep', 'send'].includes(choice)) early = null
-  if (choice === 'cancel') return putBack($, text, 'auto-model: the prompt is back in the box.')
+  if (choice === 'cancel') return backToBox($, text, e.origin?.kind, 'auto-model:')
   // The engine refuses a compaction or a swap from a prompt.submit hook,
   // whose prompt it would run under: the prompt leaves this hook, and is sent
   // again once the session call ran, outside any hook (sendAfter).
   if (choice === 'compact' || choice === 'new') {
-    $.clock.after(0, () => void sendAfter($, choice, text).catch(() => undefined))
+    $.clock.after(0, () => void sendAfter($, choice, text, e.origin?.kind).catch(() => undefined))
     return { drop: choice === 'new' ? 'auto-model: a new conversation starts, then the prompt goes.' : 'auto-model: the conversation is compacted, then the prompt goes.' }
   }
   if (held.shift && choice === 'switch') await patch($, { once: held.shift.want })
@@ -422,30 +448,48 @@ async function hold($: $, e: any, next: any, held: Held) {
 }
 
 // The held prompt after the compaction or the new conversation the person
-// chose, sent as theirs: their answer to the question is the consent, which
-// the engine honours for ten seconds and drops past them, the prompt then
-// going as the mod's in their words. Back to the box when either fails.
-async function sendAfter($: $, choice: 'compact' | 'new', held: string) {
+// chose, in their words (`asUser`). The engine counts it as theirs (consent)
+// only after an answer given in the terminal, within ten seconds of it, with
+// no clear since: after a compaction answered there and done that fast.
+// Otherwise (a new conversation, which is a clear; a longer compaction; an
+// answer from a phone) it goes as this mod's prompt, in a turn of its own.
+// When either fails: back to the box, or for a phone, said in a toast the
+// phone does not show, which is all the mod has left there.
+async function sendAfter($: $, choice: 'compact' | 'new', held: string, origin: string | undefined) {
   try {
     const r = choice === 'new' ? await $.session.load({ messages: [] }) : await $.session.compact()
     if (r.skip !== undefined) throw new Error(r.skip)
     // This mod's own hook on that event is not raised by its own call.
     await (choice === 'new' ? enterConversation($) : markCompacted($))
   } catch (err) {
-    $.ui.toast(`auto-model: ${err instanceof Error ? err.message : String(err)}; the prompt is back in the box`)
-    await $.prompt.fill({ text: held }).catch(() => undefined)
+    $.ui.toast(`auto-model: ${err instanceof Error ? err.message : String(err)}; the prompt was not sent`)
+    if (origin !== 'bridge') await $.prompt.fill({ text: held }).catch(() => undefined)
     return
   }
   // A plugin's prompt passes no prefix of the person's: its model is set here, after a new conversation emptied the state.
   const { model, text } = parsePrefix(held)
   const isPrefixed = model !== null && text.trim() !== ''
   if (isPrefixed) await patch($, { once: model })
-  const consent = choice === 'new' ? 'Chose a new conversation for the held prompt' : 'Chose to compact before the held prompt'
-  const r = await $.prompt.submit({ text: isPrefixed ? text : held, asUser: true, consent })
+  const consent = choice === 'compact' ? { consent: 'Chose to compact before the held prompt' } : {}
+  const r = await $.prompt.submit({ text: isPrefixed ? text : held, asUser: true, ...consent })
   if (r.drop === undefined) return
   if (isPrefixed) await patch($, { once: null })
-  $.ui.toast(`auto-model: the prompt was not sent (${r.drop}); it is back in the box`)
-  await $.prompt.fill({ text: held }).catch(() => undefined)
+  $.ui.toast(`auto-model: the prompt was not sent (${r.drop})`)
+  if (origin !== 'bridge') await $.prompt.fill({ text: held }).catch(() => undefined)
+}
+
+/**
+ * The `prompt.submit` hook failed (a throw, its budget). Once the person
+ * answered a held prompt's question, the prompt goes back to the box rather
+ * than through against their choice; before that, it goes on, as a broken
+ * mod never blocks a prompt. One that already went on stays as it went.
+ */
+export async function promptFailed($: $, e: any, next: any) {
+  const held = answered
+  answered = null
+  if (next.called || held === null) return next(e)
+  $.ui.toast(`auto-model failed after your answer (${next.error?.message ?? next.error?.kind ?? 'unknown'})`)
+  return backToBox($, held.text, held.origin, 'auto-model failed after your answer.')
 }
 
 function join(text: string) {
@@ -512,12 +556,13 @@ export async function turnStart($: $, e: { text: string; agentId?: string }) {
     turnCounts = { edits: 0, tools: 0 }
     isPlainTurn = isPlainNext
     isPlainNext = false
-    await noticeCompaction($).catch(() => undefined)
     return
   }
   if (agentBriefs.has(e.agentId)) return
   const brief = takeBrief(e.text)
-  if (brief !== undefined) agentBriefs.set(e.agentId, brief)
+  if (brief === undefined) return
+  agentBriefs.set(e.agentId, brief)
+  await bindAgent($, e.agentId, brief, null)
 }
 
 // The oldest brief spawned with this prompt, or the given one, off the queue.
@@ -528,6 +573,29 @@ function takeBrief(prompt: string, which?: Brief): Brief | undefined {
   const [brief] = at < 0 ? [] : queue.splice(at, 1)
   if (queue.length === 0) briefs.delete(prompt)
   return brief
+}
+
+// What a subagent's record says before its first request; `model`: what the
+// engine resolved for it, null while the spawn has not answered.
+function recordOf(id: string, b: Brief, model: string | null): AutoModelAgent {
+  const base = { id, description: b.description, subagentType: b.subagentType, model, effort: null, at: b.at }
+  if (b.picking !== null) return { ...base, source: 'classifier', reason: 'the classifier is reading its brief' }
+  const source = b.kept ?? unpickedSource({ callModel: b.callModel, model, parentModel: b.parentModel, isFork: b.isFork })
+  return { ...base, source, reason: AGENT_REASONS[source] }
+}
+
+// A subagent bound to its id: its record, made at the first of its first
+// turn and the spawn's answer; at the answer, the model the engine resolved,
+// unless its first request already said what it runs on. A resumed run
+// already recorded keeps its record.
+async function bindAgent($: $, id: string, b: Brief, model: string | null) {
+  await write($, s => {
+    const agent = s.agents.find(a => a.id === id)
+    if (!agent) return { ...s, agents: putAgent(s.agents, recordOf(id, b, model)) }
+    if (b.kept === 'resumed' || model === null || stepped.has(id)) return s
+    const fresh = recordOf(id, b, model)
+    return { ...s, agents: putAgent(s.agents, { ...agent, model, ...(b.picking === null ? { source: fresh.source, reason: fresh.reason } : {}) }) }
+  })
 }
 
 // A subagent's record changed in place; nothing when it has none.
@@ -542,8 +610,8 @@ async function changeAgent($: $, id: string, change: Partial<AutoModelState['age
 // definition fixed. Its record says the effort its definition (or the call)
 // set; a model other than its parent's was its definition's, since the
 // call's was taken off at spawn.
-async function settleAgent($: $, agentId: string, brief: Brief): Promise<{ model?: string; effort?: Effort }> {
-  const [pick, agents] = await Promise.all([brief.picking, $.agent.list().catch(() => [])])
+async function settleAgent($: $, agentId: string, brief: Brief, picking: Promise<Pick | null>): Promise<{ model?: string; effort?: Effort }> {
+  const [pick, agents] = await Promise.all([picking, $.agent.list().catch(() => [])])
   const record = agents.find(a => a.id === agentId)
   if (!pick) {
     // No pick: the model the call named runs, as it would have without the classifier.
@@ -571,6 +639,7 @@ export async function turnComplete($: $, e: { answer: string; agentId?: string }
   // An interrupted turn often ends with nothing said: the answer before it stays the context.
   const answer = e.answer.trim() === '' ? {} : { lastAnswer: e.answer.slice(-1500) }
   await patch($, { ...answer, lastTurn: turnCounts, isPicking: false })
+  await noticeCompaction($).catch(() => undefined)
 }
 
 /** Whether this request picks the model, so the cache's reading is needed: a main turn's first, or the next after a prompt typed during the turn. */
@@ -578,11 +647,11 @@ function picksAt(e: { agentId?: string; index: number }): boolean {
   return e.agentId === undefined && (e.index === 0 || midTurnText !== null)
 }
 
-// A compaction: the next turn may switch model cheaply. The count is read
-// anew at the next prompt or turn, so the fallback does not take the same
-// compaction again.
+// A compaction: the next turn may switch model cheaply. The first row is
+// read anew at the next prompt or turn end, so the history does not take the
+// same compaction again.
 async function markCompacted($: $) {
-  await patch($, { isCompacted: true, apiMessages: null })
+  await patch($, { isCompacted: true, headRow: null })
 }
 
 /** `session.compact`, once it ran: one of the main conversation, and not a precompute, compacted it. */
@@ -590,31 +659,40 @@ export async function compacted($: $, e: { trigger: string; agentId?: string }, 
   if (e.agentId === undefined && e.trigger !== 'precompute' && r.skip === undefined) await markCompacted($)
 }
 
-// The fallback, for an account where a built-in plugin withholds
-// session.compact: the main thread's messages drop in number after a
-// compaction (or a rewind). Counted at each prompt and each main turn.
+// For an account where a built-in plugin withholds session.compact: the
+// history. A compaction summarizes the conversation's oldest rows, so its
+// first row as last seen is gone, and the engine refuses to read on from it;
+// a rewind past it too. Another session id is another conversation (a
+// /clear, a resume, a branch), which starts over instead. Read at each
+// prompt and each main turn's end, so a compaction inside a long turn counts.
 async function noticeCompaction($: $) {
-  const messages = await $.session.messages({ as: 'api' })
-  if (!Array.isArray(messages)) return
-  const count = messages.length
-  await write($, s => {
-    if (s.apiMessages === count) return s
-    const isDrop = s.apiMessages !== null && count < s.apiMessages
-    return { ...s, apiMessages: count, ...(isDrop ? { isCompacted: true } : {}) }
-  })
+  const id = await $.session.id()
+  if ((await read($, state)).session !== id) await enterConversation($)
+  const head = (await read($, state)).headRow
+  const isGone = head !== null && !Array.isArray(await $.session.messages({ after: head }))
+  if (head !== null && !isGone) return
+  const rows = await $.session.messages({ last: 4096 })
+  const first = Array.isArray(rows) ? (rows[0]?.uuid ?? null) : null
+  await write($, s => (s.session === id ? { ...s, headRow: first, ...(isGone ? { isCompacted: true } : {}) } : s))
 }
 
 /** `turn.step`: every model request. The main thread's first request of a turn picks; each request goes out with the turn's model and effort, a subagent's with its own. The stream passes unchanged. */
 export async function* step($: $, e: any, next: any): AsyncGenerator<any, any> {
   if (e.agentId !== undefined) {
     const brief = agentBriefs.get(e.agentId)
-    if (brief && !agentSettings.has(e.agentId)) agentSettings.set(e.agentId, settleAgent($, e.agentId, brief).catch(() => ({})))
+    if (brief?.picking && !agentSettings.has(e.agentId)) agentSettings.set(e.agentId, settleAgent($, e.agentId, brief, brief.picking).catch(() => ({})))
     const settings = (await agentSettings.get(e.agentId)) ?? {}
     const sent = { ...e, ...settings }
-    // What its first request goes out with is what it runs on.
+    // What its first request goes out with is what it runs on, and for an
+    // agent the classifier does not read, what chose it.
     if (!stepped.has(e.agentId)) {
       stepped.add(e.agentId)
-      await changeAgent($, e.agentId, { model: sent.model, effort: sent.effort === undefined ? null : String(sent.effort) }).catch(() => undefined)
+      const fresh = brief && brief.picking === null && brief.kept !== 'resumed' ? recordOf(e.agentId, brief, sent.model) : null
+      await changeAgent($, e.agentId, {
+        model: sent.model,
+        effort: sent.effort === undefined ? null : String(sent.effort),
+        ...(fresh ? { source: fresh.source, reason: fresh.reason } : {}),
+      }).catch(() => undefined)
     }
     return yield* next(sent)
   }
@@ -666,46 +744,35 @@ export async function* step($: $, e: any, next: any): AsyncGenerator<any, any> {
  * recorded with what chose its model.
  */
 export async function agentSpawn($: $, e: any, next: any) {
-  const at = await $.clock.now()
-  if (e.resume || e.isTeammate || e.workflow) {
-    const r = await next(e)
-    if (r.agentId === undefined) return r
-    const source: UnpickedSource = e.resume
-      ? 'resumed'
-      : e.workflow
-        ? 'workflow'
-        : unpickedSource({ callModel: e.model, model: r.model ?? null, parentModel: e.parentModel, isFork: e.fork })
-    // A resumed run already recorded keeps its record.
-    await write($, s =>
-      e.resume && s.agents.some(a => a.id === r.agentId)
-        ? s
-        : { ...s, agents: putAgent(s.agents, { id: r.agentId, description: e.description, subagentType: e.subagentType, model: r.model ?? null, effort: null, source, reason: AGENT_REASONS[source], at }) },
-    ).catch(() => undefined)
-    return r
-  }
-  const picking = classify($, {
-    kind: 'subagent',
-    text: e.prompt,
+  const isKept = e.resume !== undefined || e.isTeammate === true || e.workflow !== undefined
+  const picking = isKept
+    ? null
+    : classify($, { kind: 'subagent', text: e.prompt, description: e.description, subagentType: e.subagentType, isFork: e.fork, allowed: allowedModels(excluded) }).catch(() => null)
+  const brief: Brief = {
+    picking,
+    ...(e.resume ? { kept: 'resumed' as const } : e.workflow ? { kept: 'workflow' as const } : {}),
     description: e.description,
     subagentType: e.subagentType,
+    at: await $.clock.now(),
+    parentModel: e.parentModel,
     isFork: e.fork,
-    allowed: allowedModels(excluded),
-  }).catch(() => null)
-  const brief: Brief = { picking, parentModel: e.parentModel, isFork: e.fork, ...(e.fork || e.model === undefined ? {} : { callModel: e.model }) }
+    ...(e.fork || e.model === undefined ? {} : { callModel: e.model }),
+  }
   briefs.set(e.prompt, [...(briefs.get(e.prompt) ?? []), brief])
-  // The model the call named is the main thread's choice, which the
-  // classifier takes over; the definition's own stays. A fork always
-  // inherits its parent's model, and its cache.
   try {
-    const r = await next(e.fork || e.model === undefined ? e : { ...e, model: undefined })
+    // The model the call named is the main thread's choice, which the
+    // classifier takes over; the definition's own stays. A fork always
+    // inherits its parent's model, and its cache.
+    const r = await next(picking === null || brief.callModel === undefined ? e : { ...e, model: undefined })
     if (r.agentId === undefined) return r
-    // Bound by its id once the engine names it: a prompt another hook
-    // rewrote still finds its pick. A refused spawn leaves nothing behind.
-    if (!agentBriefs.has(r.agentId) && takeBrief(e.prompt, brief) !== undefined) agentBriefs.set(r.agentId, brief)
-    await write($, s => ({
-      ...s,
-      agents: putAgent(s.agents, { id: r.agentId, description: e.description, subagentType: e.subagentType, model: r.model ?? null, effort: null, source: 'classifier', reason: 'the classifier is reading its brief', at }),
-    })).catch(() => undefined)
+    // Bound by its id once the engine names it, unless its first turn was:
+    // a prompt another hook rewrote still finds its brief. A resumed run
+    // bound earlier keeps its first brief. A refused spawn leaves nothing behind.
+    const bound = agentBriefs.get(r.agentId) ?? (takeBrief(e.prompt, brief) !== undefined ? brief : undefined)
+    if (bound !== undefined) {
+      agentBriefs.set(r.agentId, bound)
+      await bindAgent($, r.agentId, bound, r.model ?? null).catch(() => undefined)
+    }
     return r
   } finally {
     takeBrief(e.prompt, brief)

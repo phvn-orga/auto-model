@@ -2,7 +2,7 @@ import { expect, mock, test } from 'claude-code/testing'
 import type { Plugin } from 'claude-code/testing'
 
 import type { AutoModelState } from '../types'
-import { EMPTY } from '../hooks/picker'
+import { EMPTY, SHAPE } from '../hooks/picker'
 import { DECISIONS_KEEP } from '../hooks/rules'
 import type { Decision, TopicView } from '../hooks/rules'
 
@@ -37,7 +37,14 @@ type Options = {
   spawned?: string
   /** What the person answers to a held prompt's question: a label, `null` to dismiss it, or a function of the question. */
   answer?: string | null | ((question: string) => string | null | Promise<string | null>)
-  messages?: number
+  /** The main conversation's rows since its last compaction, by uuid, oldest first. */
+  rows?: string[]
+  /** Every state write fails once the person answered a held prompt's question. */
+  failWritesAfterAnswer?: boolean
+  /** The engine's measures cannot be read. */
+  usageFails?: boolean
+  /** The test's engine, through which the spawned subagent starts and sends its first request before the spawn answers. */
+  stepsBeforeSpawnAnswers?: any
   /** The tool uses each main-thread request answers with. */
   toolUses?: { id: string; name: string; input: unknown }[]
   /** Why the engine refuses a compaction; absent, it compacts. */
@@ -55,7 +62,8 @@ const engine = (on: any, opts: Options) => {
   let version = 1
   let session = 's1'
   let cache = opts.cache ?? {}
-  let messages = opts.messages ?? 0
+  let rows = opts.rows ?? []
+  let isFailing = false
   const seen = {
     asks: [] as string[],
     questions: [] as { question: string; options: string[] }[],
@@ -69,17 +77,30 @@ const engine = (on: any, opts: Options) => {
   }
   const clock = mock.clock(on, { now: NOW })
   on('session.id', () => ({ value: session }))
-  on('session.usage', () => ({
+  on('session.usage', () => {
+    if (opts.usageFails) throw new Error('no measures')
+    return {
     value: { startedAt: 0, context: { window: 200_000, ...(cache.tokens === undefined ? {} : { tokens: cache.tokens }) }, rateLimits: [], ...(cache.isWarm === undefined ? {} : { promptCache: { isWarm: cache.isWarm, ttl: '5m' } }) },
-  }))
-  on('session.messages', () => ({ value: Array.from({ length: messages }, () => ({ role: 'user', content: 'x' })) }))
+    }
+  })
+  // The rows as the engine reads them: on from a row, which a compaction or a rewind took away refuses; or the newest.
+  const row = (uuid: string) => ({ role: 'user', text: uuid, toolUses: [], uuid })
+  on('session.messages', (_: any, e: any) => {
+    if (e.as === 'api') return { value: rows.map(() => ({ role: 'user', content: 'x' })) }
+    if (e.after !== undefined) {
+      const at = rows.indexOf(e.after)
+      return { value: at < 0 ? { deny: `${e.after} was left behind the last compaction` } : rows.slice(at + 1).map(row) }
+    }
+    return { value: rows.slice(-(e.last ?? 4096)).map(row) }
+  })
   on('state.get', (_: any, e: any, next: any) => {
-    if (e.plugin === 'auto-model' && e.key === 'picker') return { value: { value: { shape: 'auto-model-1', value: values.picker }, version } }
+    if (e.plugin === 'auto-model' && e.key === 'picker') return { value: { value: { shape: SHAPE, value: values.picker }, version } }
     if (e.plugin === 'topics' && e.key === 'register') return { value: { value: opts.topics, version: 1 } }
     return next(e)
   })
   on('state.set', (_: any, e: any, next: any) => {
     if (e.plugin !== 'auto-model') return next(e)
+    if (isFailing) throw new Error('the store is gone')
     if (e.ifVersion !== undefined && e.ifVersion !== version) return { value: { isSet: false, version } }
     values.picker = e.value.value
     version += 1
@@ -98,12 +119,22 @@ const engine = (on: any, opts: Options) => {
     const q = e.questions[0]
     seen.questions.push({ question: q.question, options: q.options.map((o: any) => o.label) })
     const answer = typeof opts.answer === 'function' ? await opts.answer(q.question) : opts.answer
+    if (opts.failWritesAfterAnswer) isFailing = true
     if (answer === null || answer === undefined) return { deny: 'dismissed' }
     return { result: { questions: e.questions, answers: { [q.question]: answer } } }
   })
-  on('agent.spawn', (_: any, e: any) => (seen.spawns.push(e), { model: opts.spawned ?? e.model ?? e.parentModel, agentId: 'a1' }))
+  on('agent.spawn', async (_: any, e: any) => {
+    seen.spawns.push(e)
+    const $ = opts.stepsBeforeSpawnAnswers
+    if ($) {
+      await $.turn.start({ text: e.prompt, turnId: 's1', agentId: 'a1' })
+      await request($, { turnId: 's1', index: 0, model: opts.spawned ?? 'claude-opus-5-5', agentId: 'a1' })
+    }
+    return { model: opts.spawned ?? e.model ?? e.parentModel, agentId: 'a1' }
+  })
   on('agent.list', () => ({ value: [{ id: 'a1', model: 'claude-opus-5-5', ...opts.agent }] }))
   on('turn.start', (_: any, e: any) => ({ turnId: e.turnId }))
+  on('turn.complete', (_: any, e: any) => ({ text: e.answer }))
   on('turn.step', async function* (_: any, e: any) {
     seen.steps.push(e)
     return { turnId: e.turnId, index: e.index, answer: '', toolUses: opts.toolUses ?? [], stopReason: 'end_turn', usage: null }
@@ -120,7 +151,7 @@ const engine = (on: any, opts: Options) => {
     clock,
     auto: () => values.picker as AutoModelState,
     setCache: (c: Cache) => (cache = c),
-    setMessages: (n: number) => (messages = n),
+    setRows: (r: string[]) => (rows = r),
     setSession: (id: string) => (session = id),
   }
 }
@@ -240,7 +271,6 @@ test('what a turn did is read off its requests: a prompt typed into it is told s
 
 test('an interrupted turn with nothing said keeps the answer before it', async ($, on) => {
   const { auto } = engine(on, { auto: { lastAnswer: 'Markdown or plain text?' } })
-  on('turn.complete', (_: any, e: any) => ({ text: e.answer }))
   await $.turn.complete({ turnId: 't1', answer: '', reason: 'aborted' } as any)
   expect(auto().lastAnswer).toBe('Markdown or plain text?')
 })
@@ -404,6 +434,31 @@ test('a prompt sent from a phone is held and asked too', async ($, on) => {
   expect(seen.submitted).toEqual(['go on'])
 })
 
+// The terminal's box is out of a phone's reach: the answer in the prompt's place says it was not sent, and holds it.
+for (const answer of ['Cancel', null]) {
+  test(`a phone prompt ${answer ? 'cancelled' : 'dismissed'} is said not sent, its text with it, and the terminal box is left alone`, async ($, on) => {
+    const { seen } = engine(on, { cache: COLD_BIG, answer })
+    const r = await $.prompt.submit({ text: 'deploy the fix', origin: { kind: 'bridge' }, wait: false } as any)
+    expect(r.drop).toContain('not sent')
+    expect(r.drop).toContain('deploy the fix')
+    expect(seen.filled).toEqual([])
+  })
+}
+
+test("a failure after the person answered never sends the prompt against their choice: it goes back to the box", async ($, on) => {
+  const { seen } = engine(on, { cache: WARM_BIG, auto: { lastModel: 'claude-haiku-5-5' }, pick: OPUS_PICK, answer: 'Switch to Opus', failWritesAfterAnswer: true })
+  const r = await $.prompt.submit({ text: 'now design the cache layer', ...COMPOSER } as any)
+  expect(r.drop).toContain('back in the box')
+  expect(seen.filled).toEqual(['now design the cache layer'])
+  expect(seen.submitted).toEqual([])
+})
+
+test('a failure before any question lets the prompt through, as a broken mod never blocks one', async ($, on) => {
+  const { seen } = engine(on, { usageFails: true })
+  await $.prompt.submit({ text: 'go on', ...COMPOSER } as any)
+  expect(seen.submitted).toEqual(['go on'])
+})
+
 test('a prompt typed over a warm cache is never held', async ($, on) => {
   const { seen } = engine(on, { cache: WARM_BIG })
   await $.prompt.submit({ text: 'typed', ...COMPOSER } as any)
@@ -501,7 +556,7 @@ test('a pinned model is never proposed a change', async ($, on) => {
   expect(seen.questions).toHaveLength(0)
 })
 
-// ---- Compaction, from the event or from the count of messages ----
+// ---- Compaction, from the event or from the history ----
 
 test('a compaction of the main conversation lets the next turn switch model; a precompute or a subagent one does not', async ($, on) => {
   const { auto } = engine(on, {})
@@ -512,30 +567,50 @@ test('a compaction of the main conversation lets the next turn switch model; a p
   expect(auto().isCompacted).toBe(true)
 })
 
-test('without the event, a drop in the main thread messages counts as a compaction, once', async ($, on) => {
-  const { auto, setMessages } = engine(on, { cache: WARM_BIG, messages: 3, auto: { apiMessages: 40 } })
+test('without the event, the conversation having lost its first row is a compaction, seen at the next prompt', async ($, on) => {
+  const { auto, setRows } = engine(on, { cache: WARM_BIG, rows: ['r1', 'r2', 'r3'] })
   await $.prompt.submit({ text: 'go on', ...COMPOSER } as any)
-  expect(auto()).toMatchObject({ isCompacted: true, apiMessages: 3 })
-  await $.turn.start({ text: 'go on', turnId: 't1' })
-  await request($, { turnId: 't1', index: 0 })
-  // The pick ran on the cheap switch; the count stays, so nothing marks it again.
+  expect(auto()).toMatchObject({ isCompacted: false, headRow: 'r1' })
+  // A conversation that grows keeps its first row.
+  setRows(['r1', 'r2', 'r3', 'r4'])
+  await $.prompt.submit({ text: 'and then', ...COMPOSER } as any)
   expect(auto().isCompacted).toBe(false)
-  setMessages(5)
-  await $.turn.start({ text: '', turnId: 't2' })
-  expect(auto().isCompacted).toBe(false)
+  setRows(['summary', 'r4'])
+  await $.prompt.submit({ text: 'and after', ...COMPOSER } as any)
+  expect(auto()).toMatchObject({ isCompacted: true, headRow: 'summary' })
 })
 
-test('after the event, the fallback does not take the same compaction again', async ($, on) => {
-  const { auto, setMessages } = engine(on, { messages: 40 })
-  await $.prompt.submit({ text: 'go on', ...COMPOSER } as any)
-  expect(auto().apiMessages).toBe(40)
-  await $.session.compact({ trigger: 'manual', messages: SUMMARY } as any)
-  setMessages(2)
-  await $.turn.start({ text: 'go on', turnId: 't1' })
-  expect(auto()).toMatchObject({ isCompacted: true, apiMessages: 2 })
-  await request($, { turnId: 't1', index: 0 })
+test('a compaction inside a long turn is seen when the turn ends, however much the turn added after it', async ($, on) => {
+  const { auto, setRows } = engine(on, { cache: SMALL, rows: ['r1', 'r2'] })
+  await mainTurn($, 'refactor the parser')
   expect(auto().isCompacted).toBe(false)
+  setRows(['summary', ...Array.from({ length: 50 }, (_, i) => `n${i}`)])
+  await $.turn.complete({ turnId: 't1', answer: 'done', reason: 'completed' } as any)
+  expect(auto()).toMatchObject({ isCompacted: true, headRow: 'summary' })
+})
+
+test('another conversation (a /clear, a resume, a branch) is no compaction: it starts over', async ($, on) => {
+  const { auto, setRows, setSession } = engine(on, { cache: WARM_BIG, rows: ['r1', 'r2'], auto: { history: [past(0)] } })
+  await $.prompt.submit({ text: 'go on', ...COMPOSER } as any)
+  setSession('s2')
+  setRows(['x1'])
+  await $.prompt.submit({ text: 'something else', ...COMPOSER } as any)
+  expect(auto()).toMatchObject({ session: 's2', isCompacted: false, headRow: 'x1', history: [] })
+})
+
+test('after the event, the history does not take the same compaction again', async ($, on) => {
+  const { auto, setRows } = engine(on, { cache: WARM_BIG, rows: ['r1', 'r2'] })
+  await $.prompt.submit({ text: 'go on', ...COMPOSER } as any)
+  await $.session.compact({ trigger: 'manual', messages: SUMMARY } as any)
+  setRows(['summary'])
   await $.prompt.submit({ text: 'and then', ...COMPOSER } as any)
+  expect(auto()).toMatchObject({ isCompacted: true, headRow: 'summary' })
+  await $.turn.start({ text: 'and then', turnId: 't1' })
+  await request($, { turnId: 't1', index: 0 })
+  // The pick ran on the cheap switch; the first row stands, so nothing marks it again.
+  expect(auto().isCompacted).toBe(false)
+  await $.turn.complete({ turnId: 't1', answer: 'ok', reason: 'completed' } as any)
+  await $.prompt.submit({ text: 'and after', ...COMPOSER } as any)
   expect(auto().isCompacted).toBe(false)
 })
 
@@ -570,6 +645,20 @@ test("a subagent the classifier gives no pick for runs on the call's model, and 
   await subagent($, 'claude-opus-5-5')
   expect(seen.steps[0]).toMatchObject({ model: 'opus' })
   expect(auto().agents[0]).toMatchObject({ source: 'call', reason: "the call's: the classifier gave no pick" })
+})
+
+// The engine may start the subagent, and send its first request, before the spawn answers.
+test('a subagent whose first request comes before the spawn answers keeps its record, and what it ran on', async ($, on) => {
+  const { seen, auto } = engine(on, { pick: { model: 'haiku', effort: 'medium', reason: 'search' }, stepsBeforeSpawnAnswers: $ })
+  await $.agent.spawn({ prompt: 'Find every caller of drawBand', description: 'find callers', subagentType: 'Explore', model: 'opus', parentModel: 'claude-opus-5-5', fork: false } as any)
+  expect(seen.steps[0]).toMatchObject({ agentId: 'a1', model: 'haiku', effort: 'medium' })
+  expect(auto().agents).toEqual([{ id: 'a1', description: 'find callers', subagentType: 'Explore', model: 'haiku', effort: 'medium', source: 'classifier', reason: 'search', at: NOW }])
+})
+
+test("a workflow's agent whose first request comes first is recorded as the workflow's, with what it ran on", async ($, on) => {
+  const { auto } = engine(on, { spawned: 'claude-sonnet-5-5', stepsBeforeSpawnAnswers: $ })
+  await $.agent.spawn({ prompt: 'Review the diff', description: 'review', subagentType: 'general-purpose', model: 'sonnet', parentModel: 'claude-opus-5-5', fork: false, workflow: { runId: 'wf_1', agentIndex: 1 } } as any)
+  expect(auto().agents).toEqual([{ id: 'a1', description: 'review', subagentType: 'general-purpose', model: 'claude-sonnet-5-5', effort: 'high', source: 'workflow', reason: 'chosen by the workflow', at: NOW }])
 })
 
 test("a workflow's agent keeps what its author chose: no classifier, recorded as the workflow's", async ($, on) => {

@@ -13,6 +13,7 @@ import {
   closeWhy,
   compacted,
   enterConversation,
+  promptFailed,
   promptSubmit,
   readOptions,
   readState,
@@ -59,7 +60,7 @@ export const register: Register = (on, options) => {
     return r
   })
 
-  on('prompt.submit', ($, e, next) => promptSubmit($, e, next))
+  on('prompt.submit', ($, e, next) => promptSubmit($, e, next)).catch(($, e, next) => promptFailed($, e, next))
 
   on('turn.start', async ($, e, next) => {
     await turnStart($, e).catch(() => undefined)
@@ -76,7 +77,8 @@ export const register: Register = (on, options) => {
     return yield* step($, e, next)
   })
 
-  on('agent.spawn', ($, e, next) => agentSpawn($, e, next))
+  // A failure spawns the agent as asked, or as it already went.
+  on('agent.spawn', ($, e, next) => agentSpawn($, e, next)).catch(($, e, next) => next(e))
 
   on('config.set', { key: CONFIG_KEY }, async ($, e, next) => {
     const refusal = excludedRefusal(e.value)

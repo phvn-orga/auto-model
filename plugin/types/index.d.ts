@@ -102,8 +102,8 @@ export type AutoModelState = {
   lastAnswer: string
   /** What the main thread's last turn did. */
   lastTurn: { edits: number; tools: number } | null
-  /** The main thread's message count as last seen: a drop means a compaction or a rewind. */
-  apiMessages: number | null
+  /** The main conversation's first row (its uuid) as last seen: gone in the same conversation, it was compacted or rewound. */
+  headRow: string | null
   /** The classifier's last main-thread decisions, oldest first, held to a bound. */
   history: AutoModelDecision[]
   /** The subagents started in this conversation, oldest first, held to a bound. */
