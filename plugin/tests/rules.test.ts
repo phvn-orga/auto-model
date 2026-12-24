@@ -179,6 +179,12 @@ test("the topics mod's register is read topic by topic: what does not fit is lef
   expect(topicsFrom({ shape: 'x', value: [good] })).toEqual([])
 })
 
+test('the steps that wait for the user are read from a topic that has them, and one that does not read costs itself alone', () => {
+  const asks = [{ step: 'Choose the store', question: 'Redis or in memory?' }, { question: 'Which?' }, null]
+  expect(topicsFrom([{ ...topic('x'), asks }])).toEqual([topic('x', { asks: ['Choose the store'] })])
+  for (const none of [undefined, [], 'Which?']) expect(topicsFrom([{ ...topic('x'), asks: none }])).toEqual([topic('x')])
+})
+
 test('the classifier reads the open topics and the three latest done', () => {
   const topics = [topic('a', { state: 'done', updatedAt: 1 }), topic('b', { state: 'done', updatedAt: 4 }), topic('open'), topic('c', { state: 'done', updatedAt: 2 }), topic('d', { state: 'done', updatedAt: 3 })]
   expect(topicsForClassifier(topics).map(t => t.label)).toEqual(['c', 'd', 'b', 'open'])

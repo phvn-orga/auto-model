@@ -195,6 +195,8 @@ export type TopicView = {
   state: 'active' | 'awaiting' | 'waiting' | 'done'
   history: string[]
   next: string[]
+  /** The steps that wait for the user, apart from `next`; absent without any, as before topics 0.2.0. */
+  asks?: string[]
   model: ModelName
   effort: Effort
   waitingOn?: string
@@ -204,6 +206,9 @@ export type TopicView = {
 const TOPIC_STATES: readonly TopicView['state'][] = ['active', 'awaiting', 'waiting', 'done']
 const isStrings = (v: unknown): v is string[] => Array.isArray(v) && v.every(x => typeof x === 'string')
 
+const askedSteps = (v: unknown): string[] =>
+  (Array.isArray(v) ? v : []).flatMap(a => (typeof a?.step === 'string' ? [a.step] : []))
+
 /** The topics mod's register as read off its state: each topic that fits, the others left out; none for anything else. */
 export const topicsFrom = (value: unknown): TopicView[] => {
   if (!Array.isArray(value)) return []
@@ -212,7 +217,8 @@ export const topicsFrom = (value: unknown): TopicView[] => {
     const state = TOPIC_STATES.find(s => s === t.state)
     const model = familyOf(typeof t.model === 'string' ? t.model : null)
     if (typeof t.label !== 'string' || !state || !model || !isEffort(t.effort) || !isStrings(t.history) || !isStrings(t.next) || typeof t.updatedAt !== 'number') return []
-    return [{ label: t.label, state, history: t.history, next: t.next, model, effort: t.effort, ...(typeof t.waitingOn === 'string' ? { waitingOn: t.waitingOn } : {}), updatedAt: t.updatedAt }]
+    const asks = askedSteps(t.asks)
+    return [{ label: t.label, state, history: t.history, next: t.next, ...(asks.length ? { asks } : {}), model, effort: t.effort, ...(typeof t.waitingOn === 'string' ? { waitingOn: t.waitingOn } : {}), updatedAt: t.updatedAt }]
   })
 }
 
@@ -229,8 +235,9 @@ export const tierOf = (model: string | null | undefined): number => {
   return f === null ? -1 : MODELS.indexOf(f)
 }
 
-/** The remaining work in one line, for the classifier. */
-export const remainingOf = (t: { next: readonly string[] }) => t.next.join('; ')
+/** The remaining work in one line, for the classifier: what waits for the user, then the session's own steps. */
+export const remainingOf = (t: { next: readonly string[]; asks?: readonly string[] }) =>
+  [...(t.asks ?? []).map(s => `${s} (waits for the user)`), ...t.next].join('; ') || 'not said'
 
 /** What the classifier reads of the register: the latest done topics, then the open ones. */
 export const topicsForClassifier = (topics: readonly TopicView[]): TopicView[] => {
@@ -321,7 +328,7 @@ export const askText = (a: Ask): string => {
   const topics = a.topics.map(t =>
     [
       `- [${t.state}${t.waitingOn ? `: ${t.waitingOn}` : ''}] ${t.label}`,
-      ...(t.next.length ? [`  remaining (${t.model} ${t.effort}): ${remainingOf(t)}`] : []),
+      ...(isOpen(t) ? [`  remaining (${t.model} ${t.effort}): ${remainingOf(t)}`] : []),
       `  done: ${t.history.slice(-3).join('; ') || 'nothing yet'}`,
     ]
       .join('\n')
