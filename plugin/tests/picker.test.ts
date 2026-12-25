@@ -350,6 +350,21 @@ test("the classifier reads the topics mod's register when it is there", async ($
   expect(seen.asks[0]).not.toContain('broken')
 })
 
+test('an open topic keeps its level in what the classifier reads when it only waits for the user, or gives no step', async ($, on) => {
+  const topics = [
+    { ...topic('design', { state: 'awaiting', next: [] }), asks: [{ step: 'Choose the store', question: 'Redis or in memory?' }] },
+    { ...topic('cache', { next: ['build it'] }), asks: [{ step: 'Set the retention', question: 'How many days?' }] },
+    topic('release', { state: 'waiting', next: [], waitingOn: 'CI', model: 'haiku', effort: 'low' }),
+    topic('old', { state: 'done', next: [] }),
+  ]
+  const { seen } = engine(on, { cache: SMALL, topics })
+  await mainTurn($, 'Redis')
+  expect(seen.asks[0]).toContain('- [awaiting] design\n  remaining (opus high): Choose the store (waits for the user)\n')
+  expect(seen.asks[0]).toContain('remaining (opus high): Set the retention (waits for the user); build it\n')
+  expect(seen.asks[0]).toContain('- [waiting: CI] release\n  remaining (haiku low): not said\n')
+  expect(seen.asks[0]).toContain('- [done] old\n  done:')
+})
+
 test('without the topics mod, the classifier is told none were recorded and the turn picks all the same', async ($, on) => {
   const { seen } = engine(on, { cache: SMALL })
   await mainTurn($, 'the second one')

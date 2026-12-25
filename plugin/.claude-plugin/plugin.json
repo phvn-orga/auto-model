@@ -1,6 +1,6 @@
 {
   "name": "auto-model",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "description": "Picks the model and effort of each prompt and each subagent: the cheapest that will do the work well, with one Haiku call.",
   "license": "MIT",
   "types": "./types/index.d.ts",
