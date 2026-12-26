@@ -102,7 +102,7 @@ export type AutoModelState = {
   lastAnswer: string
   /** What the main thread's last turn did. */
   lastTurn: { edits: number; tools: number } | null
-  /** The main conversation's first row (its uuid) as last seen: gone in the same conversation, it was compacted or rewound. */
+  /** The main conversation's first row (its uuid) the engine reads on from: refused in the same conversation, it was compacted or rewound. */
   headRow: string | null
   /** The classifier's last main-thread decisions, oldest first, held to a bound. */
   history: AutoModelDecision[]

@@ -37,7 +37,7 @@ type Options = {
   spawned?: string
   /** What the person answers to a held prompt's question: a label, `null` to dismiss it, or a function of the question. */
   answer?: string | null | ((question: string) => string | null | Promise<string | null>)
-  /** The main conversation's rows since its last compaction, by uuid, oldest first. */
+  /** The main conversation's rows, by uuid, oldest first. */
   rows?: string[]
   /** Every state write fails once the person answered a held prompt's question. */
   failWritesAfterAnswer?: boolean
@@ -63,6 +63,8 @@ const engine = (on: any, opts: Options) => {
   let session = 's1'
   let cache = opts.cache ?? {}
   let rows = opts.rows ?? []
+  // How many of the oldest rows a compaction left behind: still listed, refused as anchors.
+  let behind = 0
   let isFailing = false
   const seen = {
     asks: [] as string[],
@@ -83,13 +85,14 @@ const engine = (on: any, opts: Options) => {
     value: { startedAt: 0, context: { window: 200_000, ...(cache.tokens === undefined ? {} : { tokens: cache.tokens }) }, rateLimits: [], ...(cache.isWarm === undefined ? {} : { promptCache: { isWarm: cache.isWarm, ttl: '5m' } }) },
     }
   })
-  // The rows as the engine reads them: on from a row, which a compaction or a rewind took away refuses; or the newest.
+  // The rows as the engine reads them: the newest, those a compaction left behind among them; or on from a row,
+  // refused for one left behind or taken away by a rewind.
   const row = (uuid: string) => ({ role: 'user', text: uuid, toolUses: [], uuid })
   on('session.messages', (_: any, e: any) => {
     if (e.as === 'api') return { value: rows.map(() => ({ role: 'user', content: 'x' })) }
     if (e.after !== undefined) {
       const at = rows.indexOf(e.after)
-      return { value: at < 0 ? { deny: `${e.after} was left behind the last compaction` } : rows.slice(at + 1).map(row) }
+      return { value: at < behind ? { deny: `${e.after} was left behind the last compaction` } : rows.slice(at + 1).map(row) }
     }
     return { value: rows.slice(-(e.last ?? 4096)).map(row) }
   })
@@ -152,6 +155,10 @@ const engine = (on: any, opts: Options) => {
     auto: () => values.picker as AutoModelState,
     setCache: (c: Cache) => (cache = c),
     setRows: (r: string[]) => (rows = r),
+    compactRows: (...added: string[]) => {
+      behind = rows.length
+      rows = [...rows, ...added]
+    },
     setSession: (id: string) => (session = id),
   }
 }
@@ -582,25 +589,32 @@ test('a compaction of the main conversation lets the next turn switch model; a p
   expect(auto().isCompacted).toBe(true)
 })
 
-test('without the event, the conversation having lost its first row is a compaction, seen at the next prompt', async ($, on) => {
-  const { auto, setRows } = engine(on, { cache: WARM_BIG, rows: ['r1', 'r2', 'r3'] })
-  await $.prompt.submit({ text: 'go on', ...COMPOSER } as any)
+test('without the event, a first row the engine no longer reads on from is a compaction, seen once', async ($, on) => {
+  const { seen, auto, setRows, compactRows } = engine(on, { cache: WARM_BIG, rows: ['r1', 'r2', 'r3'] })
+  await mainTurn($, 'go on', 't1')
   expect(auto()).toMatchObject({ isCompacted: false, headRow: 'r1' })
   // A conversation that grows keeps its first row.
   setRows(['r1', 'r2', 'r3', 'r4'])
-  await $.prompt.submit({ text: 'and then', ...COMPOSER } as any)
+  await mainTurn($, 'go on', 't2')
   expect(auto().isCompacted).toBe(false)
-  setRows(['summary', 'r4'])
-  await $.prompt.submit({ text: 'and after', ...COMPOSER } as any)
-  expect(auto()).toMatchObject({ isCompacted: true, headRow: 'summary' })
+  compactRows('summary', 'r5')
+  await mainTurn($, 'go on', 't3')
+  expect(auto()).toMatchObject({ isCompacted: false, headRow: 'summary' })
+  expect(seen.steps[2]).toMatchObject({ model: 'sonnet' })
+  await mainTurn($, 'go on', 't4')
+  expect(seen.steps[3]).toMatchObject({ model: 'claude-opus-5-5' })
+  compactRows('summary2')
+  await mainTurn($, 'go on', 't5')
+  expect(seen.steps[4]).toMatchObject({ model: 'sonnet' })
+  expect(auto()).toMatchObject({ isCompacted: false, headRow: 'summary2' })
 })
 
 test('a compaction inside a long turn is seen when the turn ends, however much the turn added after it', async ($, on) => {
-  const { auto, setRows } = engine(on, { cache: SMALL, rows: ['r1', 'r2'] })
-  await mainTurn($, 'refactor the parser')
+  const { auto, compactRows } = engine(on, { cache: SMALL, rows: ['r1', 'r2'] })
+  await mainTurn($, 'go on')
   expect(auto().isCompacted).toBe(false)
-  setRows(['summary', ...Array.from({ length: 50 }, (_, i) => `n${i}`)])
-  await $.turn.complete({ turnId: 't1', answer: 'done', reason: 'completed' } as any)
+  compactRows('summary', ...Array.from({ length: 50 }, (_, i) => `n${i}`))
+  await $.turn.complete({ answer: 'done', turnId: 't1' })
   expect(auto()).toMatchObject({ isCompacted: true, headRow: 'summary' })
 })
 
@@ -614,10 +628,10 @@ test('another conversation (a /clear, a resume, a branch) is no compaction: it s
 })
 
 test('after the event, the history does not take the same compaction again', async ($, on) => {
-  const { auto, setRows } = engine(on, { cache: WARM_BIG, rows: ['r1', 'r2'] })
+  const { auto, compactRows } = engine(on, { cache: WARM_BIG, rows: ['r1', 'r2'] })
   await $.prompt.submit({ text: 'go on', ...COMPOSER } as any)
   await $.session.compact({ trigger: 'manual', messages: SUMMARY } as any)
-  setRows(['summary'])
+  compactRows('summary')
   await $.prompt.submit({ text: 'and then', ...COMPOSER } as any)
   expect(auto()).toMatchObject({ isCompacted: true, headRow: 'summary' })
   await $.turn.start({ text: 'and then', turnId: 't1' })
@@ -627,6 +641,9 @@ test('after the event, the history does not take the same compaction again', asy
   await $.turn.complete({ turnId: 't1', answer: 'ok', reason: 'completed' } as any)
   await $.prompt.submit({ text: 'and after', ...COMPOSER } as any)
   expect(auto().isCompacted).toBe(false)
+  compactRows('summary2')
+  await $.turn.complete({ answer: 'done', turnId: 't3' })
+  expect(auto()).toMatchObject({ isCompacted: true, headRow: 'summary2' })
 })
 
 // ---- Subagents: picked by the classifier, else kept with what chose their model ----
