@@ -647,7 +647,7 @@ function picksAt(e: { agentId?: string; index: number }): boolean {
   return e.agentId === undefined && (e.index === 0 || midTurnText !== null)
 }
 
-// A compaction: the next turn may switch model cheaply. The first row is
+// A compaction: the next turn may switch model cheaply. The head row is
 // read anew at the next prompt or turn end, so the history does not take the
 // same compaction again.
 async function markCompacted($: $) {
@@ -659,10 +659,24 @@ export async function compacted($: $, e: { trigger: string; agentId?: string }, 
   if (e.agentId === undefined && e.trigger !== 'precompute' && r.skip === undefined) await markCompacted($)
 }
 
+// The first of these rows the engine still reads on from. After a compaction
+// it lists the older rows too and refuses each of them: the refused ones all
+// come before the others, so a binary search finds where they end.
+async function firstAnchor($: $, uuids: readonly string[]): Promise<string | null> {
+  let low = 0
+  let high = uuids.length
+  while (low < high) {
+    const mid = (low + high) >> 1
+    if (Array.isArray(await $.session.messages({ after: uuids[mid]! }))) high = mid
+    else low = mid + 1
+  }
+  return uuids[low] ?? null
+}
+
 // For an account where a built-in plugin withholds session.compact: the
-// history. A compaction summarizes the conversation's oldest rows, so its
-// first row as last seen is gone, and the engine refuses to read on from it;
-// a rewind past it too. Another session id is another conversation (a
+// history. A compaction summarizes the conversation's oldest rows, so the
+// engine refuses to read on from the first row it accepted until then; a
+// rewind past it too. Another session id is another conversation (a
 // /clear, a resume, a branch), which starts over instead. Read at each
 // prompt and each main turn's end, so a compaction inside a long turn counts.
 async function noticeCompaction($: $) {
@@ -672,7 +686,7 @@ async function noticeCompaction($: $) {
   const isGone = head !== null && !Array.isArray(await $.session.messages({ after: head }))
   if (head !== null && !isGone) return
   const rows = await $.session.messages({ last: 4096 })
-  const first = Array.isArray(rows) ? (rows[0]?.uuid ?? null) : null
+  const first = Array.isArray(rows) ? await firstAnchor($, rows.flatMap(r => (r.uuid ? [r.uuid] : []))) : null
   await write($, s => (s.session === id ? { ...s, headRow: first, ...(isGone ? { isCompacted: true } : {}) } : s))
 }
 
