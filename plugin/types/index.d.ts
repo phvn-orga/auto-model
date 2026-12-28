@@ -16,8 +16,12 @@ export type AutoModelSize = 'small' | 'medium' | 'large'
  * conversation, which starts on the model wanted.
  */
 export type AutoModelFeasibility = 'switch' | 'keep' | 'new'
-/** Where the main thread's model comes from: the classifier, the person's pin, or a `#` prefix for one prompt. */
-export type AutoModelSource = 'auto' | 'pin' | 'once'
+/**
+ * Where the main thread's model comes from: the classifier, the person's pin,
+ * the model the person named for one prompt (a `#` prefix, a held prompt's
+ * answer), or the agent, which asked for it with a compaction.
+ */
+export type AutoModelSource = 'auto' | 'pin' | 'once' | 'agent'
 
 /**
  * The classifier's decision, in the order it is made: the size of the work,
@@ -47,8 +51,10 @@ export type AutoModelDecision = {
   effort: AutoModelEffort
   modelReason: string
   effortReason: string
-  /** Who chose `kept`: the classifier, the person's pin, or a `#` prefix. */
+  /** Who chose `kept`. */
   source: AutoModelSource
+  /** Why the agent asked for `kept`, in its words; present when `source` is `agent`. */
+  agentReason?: string
   /** The tokens in context when it was made; null when unknown. */
   tokens: number | null
 }
@@ -95,8 +101,12 @@ export type AutoModelState = {
   isWhyOpen: boolean
   /** The classifier is choosing the main thread's model and effort now. */
   isPicking: boolean
-  /** A compaction (or a rewind) happened and no turn has picked a model since: a switch is cheap. */
+  /** A compaction (or a rewind) happened and no turn has picked a model since. */
   isCompacted: boolean
+  /** The agent moved the session to a weaker model for the work it resumed: the person's prompts may move it back up without a question. */
+  isLowered: boolean
+  /** The model family the main thread was last told it runs on; null when it was not told, or a compaction took that away. */
+  told: AutoModelFamily | null
   isPlanMode: boolean
   /** The end of the main thread's last answer, for the classifier. */
   lastAnswer: string

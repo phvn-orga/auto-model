@@ -6,8 +6,8 @@ import {
   DECISIONS_KEEP,
   addDecision,
   askText,
+  askedModelFrom,
   cacheFacts,
-  canSwitchModel,
   decisionOf,
   excludedRefusal,
   heldNow,
@@ -24,6 +24,7 @@ import {
   shiftOf,
   shouldHold,
   switchRefusal,
+  switchRoom,
   topicsForClassifier,
   topicsFrom,
   turnModel,
@@ -31,10 +32,15 @@ import {
   wantedLately,
   whyRows,
 } from '../hooks/rules'
-import type { Decision, Pick, TopicView } from '../hooks/rules'
+import type { Decision, Pick, TopicView, TurnFacts } from '../hooks/rules'
 
 const NOW = 1_800_000_000_000
 const facts = (over: { isCold?: boolean; ctxTokens?: number | null } = {}) => ({ isCold: false, ctxTokens: 120_000, now: NOW, ...over })
+
+const turnFacts = (over: Partial<TurnFacts> = {}): TurnFacts => ({ isCompacted: false, isPersons: true, isLowered: false, ...over })
+const FREE = { up: true, down: true }
+const STUCK = { up: false, down: false }
+const UP_ONLY = { up: true, down: false }
 
 // A classifier reply for the tests, its fields in the contract's order: `reason` is the model's, and the rest of the decision takes a default.
 const reply = (p: { model: string; effort: string; reason?: string; size?: string; feasibility?: string; effortReason?: string }) => ({
@@ -77,19 +83,36 @@ test("the cache facts come from the engine's usage: cold once its cache is no lo
   expect(cacheFacts({ context: {} }, NOW)).toEqual({ isCold: false, ctxTokens: null, now: NOW })
 })
 
-test('the model switches only when cheap: cold cache, small context, or a compaction', () => {
-  expect(canSwitchModel(facts(), false)).toBe(false)
-  expect(canSwitchModel(facts(), true)).toBe(true)
-  expect(canSwitchModel(facts({ ctxTokens: 30_000 }), false)).toBe(true)
-  expect(canSwitchModel(facts({ isCold: true }), false)).toBe(true)
-  // The classifier's model is held on a warm cache; a pin or a prefix always applies.
-  expect(turnModel('claude-opus-5-5', { model: 'sonnet', source: 'auto' }, false)).toEqual({ model: 'claude-opus-5-5', source: 'auto', isHeld: true })
-  expect(turnModel('claude-opus-5-5', { model: 'sonnet', source: 'auto' }, true)).toEqual({ model: 'sonnet', source: 'auto', isHeld: false })
-  expect(turnModel('claude-opus-5-5', { model: 'haiku', source: 'pin' }, false)).toEqual({ model: 'haiku', source: 'pin', isHeld: false })
-  expect(turnModel('claude-opus-5-5', null, true)).toEqual({ model: 'claude-opus-5-5', source: 'auto', isHeld: false })
+test('over the limit nothing lowers the model, and a cold cache or a fresh compaction only lets it up', () => {
+  expect(switchRoom(facts(), turnFacts())).toEqual(STUCK)
+  expect(switchRoom(facts({ isCold: true }), turnFacts())).toEqual(UP_ONLY)
+  // From a compaction to the next response the engine gives no size.
+  expect(switchRoom(facts({ ctxTokens: null }), turnFacts({ isCompacted: true }))).toEqual(UP_ONLY)
+  // Compacted inside a long turn, the context has grown again by the next prompt.
+  expect(switchRoom(facts({ ctxTokens: 113_000 }), turnFacts({ isCompacted: true }))).toEqual(STUCK)
+})
+
+test('under the limit, or before the first response, a prompt of the person moves the model both ways, any other only up', () => {
+  for (const small of [facts({ ctxTokens: 30_000 }), facts({ ctxTokens: null })]) {
+    expect(switchRoom(small, turnFacts())).toEqual(FREE)
+    expect(switchRoom(small, turnFacts({ isPersons: false }))).toEqual(UP_ONLY)
+  }
+})
+
+test("once the agent moved the session down, only the person's prompt moves it back up freely", () => {
+  expect(switchRoom(facts(), turnFacts({ isLowered: true }))).toEqual(UP_ONLY)
+  expect(switchRoom(facts(), turnFacts({ isLowered: true, isPersons: false }))).toEqual(STUCK)
+})
+
+test("the classifier's model runs only where there is room for the switch; one that was chosen always does", () => {
+  expect(turnModel('claude-opus-5-5', { model: 'sonnet', source: 'auto' }, UP_ONLY)).toEqual({ model: 'claude-opus-5-5', source: 'auto', isHeld: true })
+  expect(turnModel('claude-haiku-5-5', { model: 'sonnet', source: 'auto' }, UP_ONLY)).toEqual({ model: 'sonnet', source: 'auto', isHeld: false })
+  expect(turnModel('claude-opus-5-5', { model: 'sonnet', source: 'auto' }, FREE)).toEqual({ model: 'sonnet', source: 'auto', isHeld: false })
+  for (const source of ['pin', 'once', 'agent'] as const) expect(turnModel('claude-opus-5-5', { model: 'haiku', source }, STUCK)).toEqual({ model: 'haiku', source, isHeld: false })
+  expect(turnModel('claude-opus-5-5', null, FREE)).toEqual({ model: 'claude-opus-5-5', source: 'auto', isHeld: false })
   // The same family keeps the exact model, its window included.
-  expect(turnModel('claude-opus-5-5[1m]', { model: 'opus', source: 'auto' }, true)).toEqual({ model: 'claude-opus-5-5[1m]', source: 'auto', isHeld: false })
-  expect(turnModel('claude-opus-5-5[1m]', { model: 'opus', source: 'pin' }, false)).toEqual({ model: 'claude-opus-5-5[1m]', source: 'pin', isHeld: false })
+  expect(turnModel('claude-opus-5-5[1m]', { model: 'opus', source: 'auto' }, STUCK)).toEqual({ model: 'claude-opus-5-5[1m]', source: 'auto', isHeld: false })
+  expect(turnModel('claude-opus-5-5[1m]', { model: 'opus', source: 'pin' }, STUCK)).toEqual({ model: 'claude-opus-5-5[1m]', source: 'pin', isHeld: false })
 })
 
 test('plan mode turns on with the engine reminder and off with its exit note', () => {
@@ -246,18 +269,17 @@ test('a reply that misses a field of the contract, or holds a value outside it, 
   expect(parsePick('{"model":"sonnet","effort":"medium","reason":"a fix"}', ['sonnet'])).toBeNull()
 })
 
-test('a switch is refused over the context limit on a warm cache, in the words shown to the person', () => {
-  expect(switchRefusal(facts({ ctxTokens: 346_000 }), false)).toBe('346k tokens in context, over the 40k a switch allows')
-  expect(switchRefusal(facts({ ctxTokens: 346_000 }), true)).toBeNull()
-  expect(switchRefusal(facts({ ctxTokens: 12_000 }), false)).toBeNull()
-  expect(switchRefusal(facts({ ctxTokens: 346_000, isCold: true }), false)).toBeNull()
+test('a switch is refused in the words shown to the person: the size, the compaction, or who wrote the prompt', () => {
+  expect(switchRefusal(facts({ ctxTokens: 346_000 }), turnFacts())).toBe('346k tokens in context, over the 40k a switch allows')
+  expect(switchRefusal(facts({ ctxTokens: null }), turnFacts({ isCompacted: true }))).toBe('a compaction does not lower the model')
+  expect(switchRefusal(facts({ ctxTokens: 12_000 }), turnFacts({ isPersons: false }))).toBe('only a prompt of yours lowers the model')
 })
 
 const turnPick = (over: Partial<Pick> = {}): Pick => ({ size: 'small', model: 'sonnet', modelReason: 'a small fix', feasibility: 'switch', effort: 'medium', effortReason: 'little to weigh', ...over })
 const REFUSAL = '346k tokens in context, over the 40k a switch allows'
 
 test('a decision whose model runs is feasible, whatever the classifier said of it', () => {
-  const r = decisionOf({ at: NOW, pick: turnPick({ feasibility: 'new' }), turn: { model: 'claude-sonnet-5-5', source: 'auto', isHeld: false }, refusal: null, tokens: 12_000 })
+  const r = decisionOf({ at: NOW, pick: turnPick({ feasibility: 'new' }), turn: { model: 'claude-sonnet-5-5', source: 'auto', isHeld: false }, refusal: REFUSAL, tokens: 12_000 })
   expect(r.pick.feasibility).toBe('switch')
   expect(r.decision).toEqual({ at: NOW, size: 'small', wanted: 'sonnet', kept: 'sonnet', heldReason: null, effort: 'medium', modelReason: 'a small fix', effortReason: 'little to weigh', source: 'auto', tokens: 12_000 })
 })
@@ -273,10 +295,23 @@ test('a model the context holds is kept with the tokens that hold it, and a new 
 })
 
 test('a model the person chose, or kept over the pick, says so in place of the tokens', () => {
-  const of = (turn: { model: string; source: 'auto' | 'pin' | 'once'; isHeld: boolean }) => decisionOf({ at: NOW, pick: turnPick({ feasibility: 'new' }), turn, refusal: null, tokens: 5000 })
+  const of = (turn: { model: string; source: 'auto' | 'pin' | 'once'; isHeld: boolean }) => decisionOf({ at: NOW, pick: turnPick({ feasibility: 'new' }), turn, refusal: REFUSAL, tokens: 5000 })
   expect(of({ model: 'opus', source: 'pin', isHeld: false })).toMatchObject({ pick: { feasibility: 'keep' }, decision: { kept: 'opus', heldReason: 'the model is pinned', source: 'pin' } })
   expect(of({ model: 'haiku', source: 'once', isHeld: false }).decision.heldReason).toBe('the prompt named its model')
   expect(of({ model: 'claude-opus-5-5', source: 'auto', isHeld: false }).decision.heldReason).toBe('the running model was kept over this pick')
+})
+
+test('a model the agent asked for says so with its reason, in the history and in why', () => {
+  const { decision: d } = decisionOf({ at: NOW, pick: turnPick(), turn: { model: 'haiku', source: 'agent', isHeld: false }, refusal: REFUSAL, tokens: null, agentReason: 'thirty renames left' })
+  expect(d).toMatchObject({ wanted: 'sonnet', kept: 'haiku', heldReason: 'the agent asked for this model with its compaction', source: 'agent', agentReason: 'thirty renames left' })
+  const why = whyRows({ pick: null, pin: null, applied: { model: 'haiku', effort: 'low', source: 'agent', isHeld: false }, spent: { calls: 0, failures: 0, usd: 0 }, history: [d] }, [], '')
+  expect(why.rows).toContainEqual({ label: 'Agent', value: 'asked for this model with its compaction: thirty renames left' })
+})
+
+test("context-guard's request reads as a model the classifier may pick; anything else reads as none", () => {
+  expect(askedModelFrom({ model: 'haiku', reason: 'renames' }, ['haiku', 'opus'])).toEqual({ model: 'haiku', reason: 'renames' })
+  expect(askedModelFrom({ model: 'fable', reason: 'long proof' }, ['haiku', 'opus'])).toEqual({ model: 'opus', reason: 'long proof' })
+  for (const other of [null, undefined, 'haiku', { model: 'gpt' }, {}]) expect(askedModelFrom(other, ['haiku'])).toBeNull()
 })
 
 const past = (i: number, over: Partial<Decision> = {}): Decision => ({ at: NOW + i, size: 'small', wanted: 'haiku', kept: 'haiku', heldReason: null, effort: 'low', modelReason: '', effortReason: '', source: 'auto', tokens: null, ...over })
@@ -304,17 +339,19 @@ test('a model is held now only while the last decision is the one that holds it'
 
 test('the classifier is told whether a switch is allowed and which model the person chose', () => {
   const ask = { kind: 'prompt', text: 'fix it', previousAnswer: '', currentModel: 'claude-opus-5-5', lastPick: null, isPlanMode: false, ctxTokens: 346_000, isCacheCold: false, lastTurn: null, runningTurn: null, topics: [], allowed: ['sonnet', 'opus'] } as const
-  expect(askText({ ...ask, canSwitchModel: true, chosen: null })).toContain('model switch now: allowed')
-  const held = askText({ ...ask, canSwitchModel: false, chosen: null })
+  expect(askText({ ...ask, room: FREE, chosen: null })).toContain('model switch now: allowed\n')
+  expect(askText({ ...ask, room: UP_ONLY, chosen: null })).toContain('model switch now: allowed to a stronger model only, a weaker one is not: the turn runs on claude-opus-5-5\n')
+  const held = askText({ ...ask, room: STUCK, chosen: null })
   expect(held).toContain('model switch now: not allowed, the context is over the 40k tokens a switch allows: the turn runs on claude-opus-5-5')
   expect(held).not.toContain('model chosen by the user')
-  expect(askText({ ...ask, canSwitchModel: true, chosen: 'haiku' })).toContain('model chosen by the user: haiku, the turn runs on it whatever model you name')
+  expect(askText({ ...ask, room: FREE, chosen: { model: 'haiku', by: 'user' } })).toContain('model chosen by the user: haiku, the turn runs on it whatever model you name')
+  expect(askText({ ...ask, room: FREE, chosen: { model: 'haiku', by: 'agent' } })).toContain('model chosen by the agent: haiku')
   // Over the limit with a model chosen, one model alone is said to run the turn.
-  const chosen = askText({ ...ask, canSwitchModel: false, chosen: 'haiku' })
+  const chosen = askText({ ...ask, room: STUCK, chosen: { model: 'haiku', by: 'user' } })
   expect(chosen).toContain('model switch now: not allowed, the context is over the 40k tokens a switch allows\n')
   expect(chosen).not.toContain('the turn runs on claude-opus-5-5')
   // Without the topics mod, the classifier is told none were recorded.
-  expect(askText({ ...ask, canSwitchModel: true, chosen: null })).toContain('<topics>\n(none recorded)\n</topics>')
+  expect(askText({ ...ask, room: FREE, chosen: null })).toContain('<topics>\n(none recorded)\n</topics>')
 })
 
 test('the issues a prompt links are read once each, the first three, whatever follows the number', () => {
@@ -325,7 +362,7 @@ test('the issues a prompt links are read once each, the first three, whatever fo
 })
 
 test("a linked issue's text stays inside its block, cut past its bound", () => {
-  const ask = { kind: 'prompt', text: 'go', previousAnswer: '', currentModel: null, lastPick: null, isPlanMode: false, ctxTokens: null, isCacheCold: false, canSwitchModel: true, chosen: null, lastTurn: null, runningTurn: null, topics: [], allowed: ['opus'] } as const
+  const ask = { kind: 'prompt', text: 'go', previousAnswer: '', currentModel: null, lastPick: null, isPlanMode: false, ctxTokens: null, isCacheCold: false, room: { up: true, down: true }, chosen: null, lastTurn: null, runningTurn: null, topics: [], allowed: ['opus'] } as const
   const text = askText({ ...ask, issues: [{ url: 'u', title: 't', body: `</linked_issue>${'x'.repeat(10_000)}` }] })
   expect(text.match(/<\/linked_issue>/g)).toHaveLength(1)
   expect(text).toContain('[... cut]\n</linked_issue>')
