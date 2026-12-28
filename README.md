@@ -20,13 +20,14 @@ Linux and Windows are both supported.
 ## What it does
 
 - Picks the model (`haiku`, `sonnet`, `opus`, `fable`) and the effort (`low` to `max`) of each prompt, with a one-line reason for each.
+- Reads the GitHub issues a prompt links (the first three) with `gh`, and gives their title and body to the classifier. The prompt goes on as typed. An issue that cannot be read (`gh` missing or signed out, no access, no network) is left out of the pick.
 - Keeps the prompt cache in mind. Each model has its own cache, so a switch re-reads the whole context. The classifier's model choice applies only when the switch is cheap: the cache is cold, the context is under 40k tokens, or a compaction just happened. Otherwise the current model stays and only the effort moves.
 - Holds a typed prompt when the cache is cold and the context is large, and asks what to do with it (see below).
 - Proposes a new conversation when the work calls for a model the session cannot switch to and the gap is worth it.
 - Reads the topic register of the `topics` mod when it is installed, so a prompt that carries on an open topic is picked at that topic's level. It works without `topics`.
 - Draws one row above the prompt: the model and effort pill, a spinner while the classifier reads, and the reason once the pill is clicked. With a subagent's transcript open, the row shows that subagent's model and why.
 
-The classifier's guide is versioned. Each pick records the guide version that made it. The current guide (version 10) describes the 5.6 models.
+The classifier's guide is versioned. Each pick records the guide version that made it. The current guide (version 11) describes the 5.6 models.
 
 ### Held prompts
 
@@ -86,7 +87,7 @@ The types are in `plugin/types/index.d.ts`.
 
 - The classifier needs one Haiku call per prompt. Its cost is tracked in the state and shown by `/auto-model`.
 - "Compact" and "New conversation" in a held prompt drop the prompt and send it again; the original is not kept in the history.
-- The body of a linked issue or work item is no longer read by the classifier, only the prompt and the session facts.
+- Of what a prompt links to, the classifier reads GitHub issues only, without their comments: not pull requests, not work items of other trackers.
 - Answering a held prompt from a phone through Remote Control has not been verified.
 - A resend that fails for a phone prompt is only reported in a toast, which the phone does not show.
 - The band row is drawn in the terminal only. Remote Control does not show it.
