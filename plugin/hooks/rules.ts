@@ -118,34 +118,64 @@ export const cacheFacts = (
   now,
 })
 
+/** What decides, beside the cache, whether the main thread may change model for a turn. */
+export type TurnFacts = {
+  /** A compaction happened and no turn has picked a model since. */
+  isCompacted: boolean
+  /** The turn answers words of the person, not a notification or another mod's prompt. */
+  isPersons: boolean
+  /** The agent moved the session down for the work it resumed. */
+  isLowered: boolean
+}
+
+/** Which ways the classifier's pick may move the main thread's model. */
+export type SwitchRoom = { up: boolean; down: boolean }
+
+// The engine gives no size from a conversation's start to its first response,
+// nor from a compaction to the next one: nothing to re-read in the first case,
+// an unknown size in the second.
+const isSmall = (c: CacheFacts, isCompacted: boolean) => (c.ctxTokens === null ? !isCompacted : c.ctxTokens < SWITCH_CONTEXT_LIMIT)
+
 /**
  * Whether the main thread may change model now: each model has its own cache,
- * so a switch writes the whole context again. Cheap only with the cache cold,
- * the context small, or just after a compaction.
+ * so a switch writes the whole context again. Down, only over a small context
+ * and for the person's own prompt: past that, nobody knows what they still
+ * have in mind for the session, so the model stays until someone asks. Up,
+ * also with the cache cold, right after a compaction, or for the person's
+ * prompt once the agent moved the session down.
  */
-export const canSwitchModel = (c: CacheFacts, isCompacted: boolean): boolean =>
-  isCompacted || c.isCold || (c.ctxTokens ?? 0) < SWITCH_CONTEXT_LIMIT
+export const switchRoom = (c: CacheFacts, t: TurnFacts): SwitchRoom => {
+  const isCheap = isSmall(c, t.isCompacted)
+  // A size given since the compaction means the context has grown again.
+  const isJustCompacted = t.isCompacted && c.ctxTokens === null
+  return { up: isCheap || isJustCompacted || c.isCold || (t.isPersons && t.isLowered), down: isCheap && t.isPersons }
+}
 
 const thousands = (tokens: number) => `${Math.round(tokens / 1000)}k`
 
-/** Why the main thread may not change model now, in the words shown to the person; null when it may. */
-export const switchRefusal = (c: CacheFacts, isCompacted: boolean): string | null =>
-  canSwitchModel(c, isCompacted) ? null : `${thousands(c.ctxTokens ?? 0)} tokens in context, over the ${thousands(SWITCH_CONTEXT_LIMIT)} a switch allows`
+/** Why the model the classifier wanted does not run, in the words shown to the person: for a switch switchRoom refuses. */
+export const switchRefusal = (c: CacheFacts, t: TurnFacts): string =>
+  isSmall(c, t.isCompacted)
+    ? 'only a prompt of yours lowers the model'
+    : c.ctxTokens === null
+      ? 'a compaction does not lower the model'
+      : `${thousands(c.ctxTokens)} tokens in context, over the ${thousands(SWITCH_CONTEXT_LIMIT)} a switch allows`
 
 /**
- * The main thread's model for a turn. A pin or a prefix is the person's
- * choice and always applies; the classifier's applies when the switch is
- * cheap, else the model the cache is warm on stays.
+ * The main thread's model for a turn. A pin, a prefix or the agent's request
+ * was chosen and always applies; the classifier's applies when there is room
+ * for the switch, else the model that runs stays.
  */
 export const turnModel = (
   current: string,
   wanted: { model: ModelName; source: ModelSource } | null,
-  canSwitch: boolean,
+  room: SwitchRoom,
 ): { model: string; source: ModelSource; isHeld: boolean } => {
   if (wanted === null) return { model: current, source: 'auto', isHeld: false }
   // Same family: the exact model stays (`claude-opus-5-5[1m]` keeps its window).
   if (familyOf(current) === wanted.model) return { model: current, source: wanted.source, isHeld: false }
-  if (wanted.source !== 'auto' || canSwitch) return { model: wanted.model, source: wanted.source, isHeld: false }
+  const isFree = MODELS.indexOf(wanted.model) > tierOf(current) ? room.up : room.down
+  if (wanted.source !== 'auto' || isFree) return { model: wanted.model, source: wanted.source, isHeld: false }
   return { model: current, source: 'auto', isHeld: true }
 }
 
@@ -155,12 +185,43 @@ type Submitted = {
   attachments?: readonly unknown[]
   turnId?: string
   wait?: boolean
-  origin?: { kind: string }
+  origin?: { kind: string; asUser?: boolean; name?: string }
 }
 
 // The person's own gestures: Enter at the terminal, or a message through
 // Remote Control, which a held prompt's question reaches as well.
 const isPerson = (e: Submitted) => (e.origin?.kind === 'composer' || e.origin?.kind === 'bridge') && !e.command && !e.isMeta
+
+/**
+ * Whether the person wrote a submitted prompt: typed (a command too), sent
+ * from their phone or by the program they run the session from, or passed on
+ * by a mod as their own words. Not a notification, a schedule, another
+ * session, nor a mod speaking for itself.
+ */
+export const isWrittenByPerson = (e: Submitted): boolean =>
+  !e.isMeta && (['composer', 'bridge', 'sdk'].includes(e.origin?.kind ?? '') || (e.origin?.kind === 'plugin' && e.origin.asUser === true))
+
+/**
+ * The waiting prompts a turn's text starts from, as [taken, left]. Several may
+ * start one turn, and the engine frames a mod's, so each is looked for on
+ * lines of its own, the longest first, and one found inside another does not
+ * count. When none is found, a hook rewrote the prompt: the oldest is taken.
+ */
+export const takePrompts = <P extends { text: string; isMidTurn?: boolean }>(waiting: readonly P[], turnText: string): [P[], P[]] => {
+  let rest = `\n${turnText}\n`
+  const taken: P[] = []
+  for (const p of [...waiting].sort((a, b) => b.text.length - a.text.length)) {
+    const at = rest.indexOf(`\n${p.text}\n`)
+    if (at < 0) continue
+    rest = `${rest.slice(0, at)}\n\0\n${rest.slice(at + p.text.length + 2)}`
+    taken.push(p)
+  }
+  if (taken.length === 0) taken.push(...waiting.filter(p => !p.isMidTurn).slice(0, 1))
+  return [taken, waiting.filter(p => !taken.includes(p))]
+}
+
+/** Whether a submitted prompt is the one context-guard resumes the work with, after the compaction the agent asked for. */
+export const isResumePrompt = (e: Submitted): boolean => e.origin?.kind === 'plugin' && e.origin.name === 'context-guard'
 
 /** Whether a submitted prompt is the person's own text, which a `#<model>` prefix may open. */
 export const isPersonPrompt = (e: Submitted): boolean => isPerson(e) && e.turnId === undefined
@@ -230,6 +291,16 @@ export const topicsFrom = (value: unknown): TopicView[] => {
   })
 }
 
+/** The model the agent asked for with a compaction, and why, in its words. */
+export type AskedModel = { model: ModelName; reason: string }
+
+/** context-guard's request as read off its state (`{ plugin: 'context-guard', key: 'askedModel' }`), held to the allowed models; null without one, or for anything else. */
+export const askedModelFrom = (value: unknown, allowed: readonly ModelName[]): AskedModel | null => {
+  const v = (value ?? {}) as Record<string, unknown>
+  if (!isModel(v.model)) return null
+  return { model: nearestAllowed(v.model, allowed), reason: typeof v.reason === 'string' ? v.reason : '' }
+}
+
 export const isOpen = (t: { state: TopicView['state'] }) => t.state !== 'done'
 
 /** How many done topics the classifier reads beside the open ones, the latest. */
@@ -296,9 +367,9 @@ export type Ask =
       isPlanMode: boolean
       ctxTokens: number | null
       isCacheCold: boolean
-      canSwitchModel: boolean
-      /** The model the person chose (a pin, a `#` prefix): the turn runs on it whatever the classifier names. */
-      chosen: ModelName | null
+      room: SwitchRoom
+      /** The model the person or the agent chose (a pin, a `#` prefix, a compaction's request): the turn runs on it whatever the classifier names. */
+      chosen: { model: ModelName; by: 'user' | 'agent' } | null
       lastTurn: { edits: number; tools: number } | null
       /** The turn still running when the prompt was typed, with what it did so far; null between turns. */
       runningTurn: { edits: number; tools: number } | null
@@ -312,6 +383,14 @@ export type Ask =
 
 const head = (s: string, n: number) => (s.length <= n ? s : `${s.slice(0, n)}\n[... cut]`)
 const attr = (s: string) => s.replace(/["<>\n]/g, ' ')
+
+const switchText = (a: Extract<Ask, { kind: 'prompt' }>): string => {
+  if (a.room.up && a.room.down) return 'allowed'
+  const stays = a.chosen ? '' : `: the turn runs on ${a.currentModel ?? 'the current model'}`
+  return a.room.up
+    ? `allowed to a stronger model only, a weaker one is not${stays}`
+    : `not allowed, the context is over the ${thousands(SWITCH_CONTEXT_LIMIT)} tokens a switch allows${stays}`
+}
 
 export const askText = (a: Ask): string => {
   if (a.kind === 'subagent') {
@@ -330,8 +409,8 @@ export const askText = (a: Ask): string => {
     `plan mode: ${a.isPlanMode ? 'on' : 'off'}`,
     `context: ${a.ctxTokens === null ? 'unknown' : `${Math.round(a.ctxTokens / 1000)}k tokens`}`,
     `prompt cache: ${a.isCacheCold ? 'cold' : 'warm'}`,
-    `model switch now: ${a.canSwitchModel ? 'allowed' : `not allowed, the context is over the ${thousands(SWITCH_CONTEXT_LIMIT)} tokens a switch allows${a.chosen ? '' : `: the turn runs on ${a.currentModel ?? 'the current model'}`}`}`,
-    ...(a.chosen ? [`model chosen by the user: ${a.chosen}, the turn runs on it whatever model you name`] : []),
+    `model switch now: ${switchText(a)}`,
+    ...(a.chosen ? [`model chosen by the ${a.chosen.by}: ${a.chosen.model}, the turn runs on it whatever model you name`] : []),
     `previous turn: ${a.lastTurn ? `${a.lastTurn.edits} file edits, ${a.lastTurn.tools} tool calls` : 'none'}`,
     ...(a.runningTurn ? [`typed during a running turn: yes, ${a.runningTurn.edits} file edits and ${a.runningTurn.tools} tool calls so far`] : []),
   ]
@@ -427,16 +506,18 @@ export const DECISIONS_KEEP = 20
 /**
  * What the classifier's reply becomes once the turn's model is settled: the
  * feasibility is the mod's to say, from the model that runs, and a model
- * other than the one wanted comes with its reason. `refusal`: why a switch is
- * not allowed (switchRefusal), null when it is.
+ * other than the one wanted comes with its reason. `refusal`: what a held
+ * switch is refused for (switchRefusal).
  */
 export const decisionOf = (a: {
   at: number
   pick: Pick
   /** The turn's model, as turnModel gave it. */
   turn: { model: string; source: ModelSource; isHeld: boolean }
-  refusal: string | null
+  refusal: string
   tokens: number | null
+  /** Why the agent asked for the turn's model, when it did. */
+  agentReason?: string
 }): { pick: Pick; decision: Decision } => {
   const { pick, turn } = a
   const kept = familyOf(turn.model) ?? pick.model
@@ -448,8 +529,10 @@ export const decisionOf = (a: {
       ? 'the model is pinned'
       : turn.source === 'once'
         ? 'the prompt named its model'
+        : turn.source === 'agent'
+          ? 'the agent asked for this model with its compaction'
         : turn.isHeld
-          ? `${a.refusal ?? 'a switch would re-read the whole context'}${feasibility === 'new' ? `; a new conversation would start on ${modelLabel(pick.model)}` : ''}`
+          ? `${a.refusal}${feasibility === 'new' ? `; a new conversation would start on ${modelLabel(pick.model)}` : ''}`
           : 'the running model was kept over this pick'
   return {
     pick: { ...pick, feasibility },
@@ -463,6 +546,7 @@ export const decisionOf = (a: {
       modelReason: pick.modelReason,
       effortReason: pick.effortReason,
       source: turn.source,
+      ...(turn.source === 'agent' ? { agentReason: a.agentReason ?? '' } : {}),
       tokens: a.tokens,
     },
   }
@@ -503,7 +587,7 @@ export const modelLabel = (model: string): string => {
 }
 
 /** A line of the reason below the pick: what it is about, and what it says. */
-export type WhyRow = { label: 'Size' | 'Effort' | 'Pinned' | 'Excluded' | 'Classifier'; value: string }
+export type WhyRow = { label: 'Size' | 'Effort' | 'Agent' | 'Pinned' | 'Excluded' | 'Classifier'; value: string }
 
 /**
  * The reason, as the band shows it: the model and effort that run (the header),
@@ -526,7 +610,7 @@ export const whyRows = (
   s: {
     pick: { model: string; effort: string; modelReason: string; effortReason?: string; size?: string; guide: number } | null
     pin: string | null
-    applied: { model: string; effort: string | null; isHeld: boolean } | null
+    applied: { model: string; effort: string | null; source?: ModelSource; isHeld: boolean } | null
     spent: { calls: number; failures: number; usd: number }
     history?: readonly Decision[]
   },
@@ -536,6 +620,8 @@ export const whyRows = (
   const rows: WhyRow[] = []
   if (s.applied && s.pick?.size) rows.push({ label: 'Size', value: s.pick.size })
   if (s.applied && s.pick?.effortReason) rows.push({ label: 'Effort', value: s.pick.effortReason })
+  const last = s.history?.at(-1)
+  if (s.applied?.source === 'agent' && last?.source === 'agent') rows.push({ label: 'Agent', value: `asked for this model with its compaction: ${last.agentReason}` })
   if (s.pin) rows.push({ label: 'Pinned', value: `${modelLabel(s.pin)}, effort stays automatic, subagents stay classified` })
   if (excluded.length > 0) rows.push({ label: 'Excluded', value: `${excluded.join(', ')}${excludedReason ? `, ${excludedReason}` : ''}` })
   const { calls, failures, usd } = s.spent
@@ -568,9 +654,13 @@ export const whyText = (r: WhyReport): string => {
 /** How many decisions and subagents `/auto-model` lists, the latest. */
 const LISTED = 5
 
+/** What the main thread is told of the model it runs on. */
+export const toldText = (model: string, effort: string | null): string =>
+  `This conversation runs on ${modelLabel(model)}${effort === null ? '' : `, effort ${effort}`}. The effort is picked again for each prompt; another line like this one says when the model changes.`
+
 /** The state as text, for `/auto-model` with no argument: what the main thread runs on and why, its latest decisions, the latest subagents. */
 export const stateText = (s: AutoModelState, excluded: readonly string[], excludedReason: string): string => {
-  const decisions = s.history.slice(-LISTED).map(d => `  ${d.wanted}${d.kept === d.wanted ? '' : `, kept ${d.kept}`} ${d.effort} (${d.size}, ${d.source}): ${d.modelReason}`)
+  const decisions = s.history.slice(-LISTED).map(d => `  ${d.wanted}${d.kept === d.wanted ? '' : `, kept ${d.kept}`} ${d.effort} (${d.size}, ${d.source}): ${d.agentReason ?? d.modelReason}`)
   const agents = s.agents.slice(-LISTED).map(a => `  ${a.description} (${a.subagentType}): ${a.model ? modelLabel(a.model) : '?'}${a.effort ? ` · ${a.effort}` : ''}, ${a.source}: ${a.reason}`)
   return [
     `Main thread\n${whyText(whyRows(s, excluded, excludedReason))}`,

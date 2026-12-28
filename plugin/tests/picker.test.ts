@@ -13,6 +13,8 @@ type Cache = { tokens?: number; isWarm?: boolean }
 const SMALL: Cache = { tokens: 12_000, isWarm: true }
 const WARM_BIG: Cache = { tokens: 150_000, isWarm: true }
 const COLD_BIG: Cache = { tokens: 150_000, isWarm: false }
+// From a compaction to the next response, the engine gives no size.
+const COMPACTED: Cache = { isWarm: true }
 
 // A classifier reply for the tests, its fields in the contract's order.
 const reply = (p: { model: string; effort: string; reason?: string; size?: string; feasibility?: string; effortReason?: string }) => ({
@@ -35,6 +37,8 @@ type Options = {
   agent?: object
   /** The model the engine resolves for a spawned subagent; absent, the call's or its parent's. */
   spawned?: string
+  /** What context-guard publishes as the model asked for; absent: the mod is not there. */
+  askedModel?: unknown
   /** What the person answers to a held prompt's question: a label, `null` to dismiss it, or a function of the question. */
   answer?: string | null | ((question: string) => string | null | Promise<string | null>)
   /** The main conversation's rows, by uuid, oldest first. */
@@ -79,6 +83,8 @@ const engine = (on: any, opts: Options) => {
     loads: [] as any[],
     commands: [] as (readonly string[])[],
     isPickingDuringAsk: [] as boolean[],
+    /** What the main thread was told, by the request it was told at. */
+    told: [] as { step: number; text: string }[],
   }
   const clock = mock.clock(on, { now: NOW })
   on('session.id', () => ({ value: session }))
@@ -109,8 +115,10 @@ const engine = (on: any, opts: Options) => {
   on('state.get', (_: any, e: any, next: any) => {
     if (e.plugin === 'auto-model' && e.key === 'picker') return { value: { value: { shape: SHAPE, value: values.picker }, version } }
     if (e.plugin === 'topics' && e.key === 'register') return { value: { value: opts.topics, version: 1 } }
+    if (e.plugin === 'context-guard' && e.key === 'askedModel') return { value: { value: opts.askedModel, version: 1 } }
     return next(e)
   })
+  on('session.append', (_: any, e: any, next: any) => (seen.told.push({ step: seen.steps.length, text: e.message.content[0].text }), next(e)))
   on('state.set', (_: any, e: any, next: any) => {
     if (e.plugin !== 'auto-model') return next(e)
     if (isFailing) throw new Error('the store is gone')
@@ -154,7 +162,12 @@ const engine = (on: any, opts: Options) => {
   })
   on('prompt.submit', (_: any, e: any) => (opts.dropPrompts ? { drop: 'refused' } : (seen.submitted.push(e.text), { text: e.text })))
   on('prompt.fill', (_: any, e: any) => (seen.filled.push(e.text), { isFilled: true }))
-  on('session.compact', () => ((seen.compactions += 1), opts.compactSkip ? { skip: opts.compactSkip } : { messages: SUMMARY }))
+  on('session.compact', () => {
+    seen.compactions += 1
+    if (opts.compactSkip) return { skip: opts.compactSkip }
+    cache = COMPACTED
+    return { messages: SUMMARY }
+  })
   // The kit cannot answer the `{ id }` of a swap, which only the engine does: it refuses each one.
   on('session.load', (_: any, e: any) => (seen.loads.push(e), { skip: 'the test kit swaps no conversation' }))
   on('session.start', (_: any, e: any) => ({ cwd: e.cwd }))
@@ -164,6 +177,8 @@ const engine = (on: any, opts: Options) => {
     clock,
     auto: () => values.picker as AutoModelState,
     setCache: (c: Cache) => (cache = c),
+    /** The model the last request was answered on, which the mock's own answers leave out. */
+    answered: (model: string) => (values.picker = { ...values.picker, lastModel: model }),
     setRows: (r: string[]) => (rows = r),
     compactRows: (...added: string[]) => {
       behind = rows.length
@@ -189,6 +204,17 @@ const request = async ($: any, e: object) => {
   }
   return stream.result
 }
+
+const OPUS = 'claude-opus-5-5'
+const HAIKU_PICK = { model: 'haiku', effort: 'low', reason: 'a status' }
+
+// A turn started by a prompt the person did not type.
+const sentTurn = async ($: any, text: string, origin: object, turnId = 't1', model = OPUS) => {
+  await $.prompt.submit({ text, origin, wait: false } as any)
+  await $.turn.start({ text, turnId })
+  await request($, { turnId, index: 0, model })
+}
+const NOTIFICATION = { kind: 'task-notification' }
 
 test('on a small context the main turn takes the classifier model and effort', async ($, on) => {
   const { seen, auto } = engine(on, { cache: SMALL })
@@ -456,7 +482,7 @@ test('Send anyway lets the held prompt through', async ($, on) => {
 
 // The engine refuses a compaction or a swap from a prompt.submit hook: the
 // prompt leaves it, and goes again once the session call ran.
-test('Compact compacts once the prompt left its hook, then sends it again as the person\'s, and the next turn may switch model', async ($, on) => {
+test('Compact compacts once the prompt left its hook, then sends it again as the person\'s, its prefix still naming the model', async ($, on) => {
   const { seen, auto, clock } = engine(on, { cache: COLD_BIG, answer: 'Compact' })
   const r = await $.prompt.submit({ text: '#opus go on', ...COMPOSER } as any)
   expect(r.drop).toContain('compacted, then the prompt goes')
@@ -464,7 +490,10 @@ test('Compact compacts once the prompt left its hook, then sends it again as the
   await clock.settle()
   expect(seen.compactions).toBe(1)
   expect(seen.submitted).toEqual(['go on'])
-  expect(auto()).toMatchObject({ isCompacted: true, once: 'opus' })
+  expect(auto().isCompacted).toBe(true)
+  await $.turn.start({ text: 'go on', turnId: 't1' })
+  await request($, { turnId: 't1', index: 0, model: 'claude-haiku-5-5' })
+  expect(seen.steps[0]).toMatchObject({ model: 'opus' })
 })
 
 test('a compaction refused puts the prompt back in the box', async ($, on) => {
@@ -617,7 +646,7 @@ test('a pinned model is never proposed a change', async ($, on) => {
 
 // ---- Compaction, from the event or from the history ----
 
-test('a compaction of the main conversation lets the next turn switch model; a precompute or a subagent one does not', async ($, on) => {
+test('a compaction of the main conversation is noted for the next turn; a precompute or a subagent one does not', async ($, on) => {
   const { auto } = engine(on, {})
   await $.session.compact({ trigger: 'precompute', messages: SUMMARY } as any)
   await $.session.compact({ trigger: 'auto', agentId: 'a1', messages: SUMMARY } as any)
@@ -626,33 +655,39 @@ test('a compaction of the main conversation lets the next turn switch model; a p
   expect(auto().isCompacted).toBe(true)
 })
 
-test('without the event, a first row the engine no longer reads on from is a compaction, seen once', async ($, on) => {
-  const { seen, auto, setRows, compactRows } = engine(on, { cache: WARM_BIG, rows: ['r1', 'r2', 'r3'] })
-  await mainTurn($, 'go on', 't1')
+test('without the event, a first row the engine no longer reads on from is a compaction, seen once: the next turn alone moves up freely', async ($, on) => {
+  const HAIKU = 'claude-haiku-5-5'
+  const opts: Options = { cache: WARM_BIG, rows: ['r1', 'r2', 'r3'], auto: { lastModel: HAIKU }, answer: 'Keep Haiku 5.5' }
+  const { seen, auto, setRows, setCache, compactRows } = engine(on, opts)
+  await sentTurn($, 'go on', NOTIFICATION, 't1', HAIKU)
   expect(auto()).toMatchObject({ isCompacted: false, headRow: 'r1' })
   // A conversation that grows keeps its first row.
   setRows(['r1', 'r2', 'r3', 'r4'])
-  await mainTurn($, 'go on', 't2')
-  expect(auto().isCompacted).toBe(false)
+  await sentTurn($, 'go on', NOTIFICATION, 't2', HAIKU)
+  expect(seen.steps[1]).toMatchObject({ model: HAIKU })
   compactRows('summary', 'r5')
-  await mainTurn($, 'go on', 't3')
-  expect(auto()).toMatchObject({ isCompacted: false, headRow: 'summary' })
+  setCache(COMPACTED)
+  await sentTurn($, 'go on', NOTIFICATION, 't3', HAIKU)
+  expect(auto().headRow).toBe('summary')
   expect(seen.steps[2]).toMatchObject({ model: 'sonnet' })
-  await mainTurn($, 'go on', 't4')
-  expect(seen.steps[3]).toMatchObject({ model: 'claude-opus-5-5' })
-  compactRows('summary2')
-  await mainTurn($, 'go on', 't5')
-  expect(seen.steps[4]).toMatchObject({ model: 'sonnet' })
-  expect(auto()).toMatchObject({ isCompacted: false, headRow: 'summary2' })
+  setCache(WARM_BIG)
+  await sentTurn($, 'go on', NOTIFICATION, 't4', HAIKU)
+  expect(seen.steps[3]).toMatchObject({ model: HAIKU })
 })
 
 test('a compaction inside a long turn is seen when the turn ends, however much the turn added after it', async ($, on) => {
-  const { auto, compactRows } = engine(on, { cache: SMALL, rows: ['r1', 'r2'] })
+  const opts: Options = { cache: SMALL, rows: ['r1', 'r2'] }
+  const { seen, auto, setCache, compactRows } = engine(on, opts)
   await mainTurn($, 'go on')
   expect(auto().isCompacted).toBe(false)
   compactRows('summary', ...Array.from({ length: 50 }, (_, i) => `n${i}`))
   await $.turn.complete({ answer: 'done', turnId: 't1' })
   expect(auto()).toMatchObject({ isCompacted: true, headRow: 'summary' })
+  // The turn went on after it: the context has grown again, and the switch costs what it did.
+  setCache({ tokens: 113_000, isWarm: true })
+  opts.pick = { model: 'opus', effort: 'high' }
+  await sentTurn($, 'CI failed', NOTIFICATION, 't2', 'claude-sonnet-5-5')
+  expect(seen.steps[1]).toMatchObject({ model: 'claude-sonnet-5-5' })
 })
 
 test('another conversation (a /clear, a resume, a branch) is no compaction: it starts over', async ($, on) => {
@@ -665,12 +700,13 @@ test('another conversation (a /clear, a resume, a branch) is no compaction: it s
 })
 
 test('after the event, the history does not take the same compaction again', async ($, on) => {
-  const { auto, compactRows } = engine(on, { cache: WARM_BIG, rows: ['r1', 'r2'] })
+  const { auto, compactRows, setCache } = engine(on, { cache: WARM_BIG, rows: ['r1', 'r2'] })
   await $.prompt.submit({ text: 'go on', ...COMPOSER } as any)
   await $.session.compact({ trigger: 'manual', messages: SUMMARY } as any)
   compactRows('summary')
   await $.prompt.submit({ text: 'and then', ...COMPOSER } as any)
   expect(auto()).toMatchObject({ isCompacted: true, headRow: 'summary' })
+  setCache(WARM_BIG)
   await $.turn.start({ text: 'and then', turnId: 't1' })
   await request($, { turnId: 't1', index: 0 })
   // The pick ran on the cheap switch; the first row stands, so nothing marks it again.
@@ -681,6 +717,192 @@ test('after the event, the history does not take the same compaction again', asy
   compactRows('summary2')
   await $.turn.complete({ answer: 'done', turnId: 't3' })
   expect(auto()).toMatchObject({ isCompacted: true, headRow: 'summary2' })
+})
+
+// ---- Over the limit, the model goes down only when someone asks for it ----
+
+test('a notification after a compaction keeps the model, and so does the typed prompt behind it', async ($, on) => {
+  const { seen, auto, setCache } = engine(on, { cache: WARM_BIG, auto: { lastModel: OPUS }, pick: HAIKU_PICK })
+  await $.session.compact({ trigger: 'manual', messages: SUMMARY } as any)
+  await sentTurn($, 'CI passed', NOTIFICATION)
+  expect(seen.steps[0]).toMatchObject({ model: OPUS, effort: 'low' })
+  setCache({ tokens: 60_000, isWarm: true })
+  await mainTurn($, 'ok, merge it', 't2')
+  expect(seen.steps[1]).toMatchObject({ model: OPUS, effort: 'low' })
+  expect(auto().history.map(d => d.kept)).toEqual(['opus', 'opus'])
+})
+
+test('a notification on a cold cache keeps the model', async ($, on) => {
+  const { seen } = engine(on, { cache: COLD_BIG, auto: { lastModel: OPUS }, pick: HAIKU_PICK })
+  await sentTurn($, 'CI passed', NOTIFICATION)
+  expect(seen.steps[0]).toMatchObject({ model: OPUS, effort: 'low' })
+})
+
+test('a typed prompt after a compaction keeps the model, without a question', async ($, on) => {
+  const { seen } = engine(on, { cache: WARM_BIG, auto: { lastModel: OPUS }, pick: HAIKU_PICK })
+  await $.session.compact({ trigger: 'manual', messages: SUMMARY } as any)
+  await mainTurn($, 'where is parsePrefix defined?')
+  expect(seen.questions).toEqual([])
+  expect(seen.steps[0]).toMatchObject({ model: OPUS, effort: 'low' })
+})
+
+for (const [current, want, pick, history] of [
+  ['claude-haiku-5-5', 'opus', { model: 'opus', effort: 'high' }, []],
+  ['claude-opus-5-5', 'haiku', HAIKU_PICK, WEAK(4)],
+] as const) {
+  test(`"Compact, then <model>" runs the held prompt on ${want}, whatever is picked after the compaction or goes first`, async ($, on) => {
+    const label = want === 'opus' ? 'Opus' : 'Haiku'
+    const opts: Options = { cache: WARM_BIG, auto: { lastModel: current, history: [...history] }, pick, answer: `Compact, then ${label}` }
+    const { seen, clock } = engine(on, opts)
+    await $.prompt.submit({ text: 'go on with the plan', ...COMPOSER } as any)
+    await clock.settle()
+    expect(seen.submitted).toEqual(['go on with the plan'])
+    opts.pick = { model: 'sonnet', effort: 'medium' }
+    // A notification that waited for the compaction starts its turn first.
+    await sentTurn($, 'CI passed', NOTIFICATION, 't1', current)
+    expect(seen.steps[0].model).not.toBe(want)
+    await $.turn.start({ text: 'go on with the plan', turnId: 't2' })
+    await request($, { turnId: 't2', index: 0, model: current })
+    expect(seen.steps[1]).toMatchObject({ model: want, effort: 'medium' })
+  })
+}
+
+test('a prompt the person did not write never lowers the model, even over a small context', async ($, on) => {
+  const { seen, auto } = engine(on, { cache: SMALL, auto: { lastModel: OPUS }, pick: HAIKU_PICK })
+  await sentTurn($, 'CI passed', NOTIFICATION)
+  await sentTurn($, 'CI passed on main', { kind: 'plugin', name: 'ci-watch' }, 't2')
+  expect(seen.steps.map(s => [s.model, s.effort])).toEqual([[OPUS, 'low'], [OPUS, 'low']])
+  expect(auto().history.at(-1)?.heldReason).toBe('only a prompt of yours lowers the model')
+  // The person's own words, passed on by a mod, are theirs.
+  await sentTurn($, 'list the TODOs', { kind: 'plugin', name: 'topics', asUser: true }, 't3')
+  expect(seen.steps[2]).toMatchObject({ model: 'haiku' })
+})
+
+test('right after a compaction, the first turn moves up without a question', async ($, on) => {
+  const { seen } = engine(on, { cache: WARM_BIG, auto: { lastModel: 'claude-haiku-5-5' }, pick: { model: 'opus', effort: 'high' } })
+  await $.session.compact({ trigger: 'manual', messages: SUMMARY } as any)
+  await $.prompt.submit({ text: 'design the cache layer', ...COMPOSER } as any)
+  await $.turn.start({ text: 'design the cache layer', turnId: 't1' })
+  await request($, { turnId: 't1', index: 0, model: 'claude-haiku-5-5' })
+  expect(seen.questions).toEqual([])
+  // Classified at its submit, with the same switches allowed: not asked twice.
+  expect(seen.asks).toHaveLength(1)
+  expect(seen.asks[0]).toContain('model switch now: allowed to a stronger model only')
+  expect(seen.steps[0]).toMatchObject({ model: 'opus', effort: 'high' })
+})
+
+test('after five weaker picks, a prompt typed right after a compaction is not asked about', async ($, on) => {
+  const { seen } = engine(on, { cache: WARM_BIG, auto: { lastModel: OPUS, history: WEAK(4) }, pick: HAIKU_PICK })
+  await $.session.compact({ trigger: 'manual', messages: SUMMARY } as any)
+  await mainTurn($, 'where is it?')
+  expect(seen.questions).toEqual([])
+  expect(seen.steps[0]).toMatchObject({ model: OPUS })
+})
+
+test('a first turn cut before its response does not let the next one lower the model', async ($, on) => {
+  const { seen } = engine(on, { cache: WARM_BIG, auto: { lastModel: OPUS }, pick: HAIKU_PICK })
+  await $.session.compact({ trigger: 'manual', messages: SUMMARY } as any)
+  await mainTurn($, 'go on')
+  await mainTurn($, 'where is it?', 't2')
+  expect(seen.steps.map(s => s.model)).toEqual([OPUS, OPUS])
+})
+
+// ---- The model the agent asks for with a compaction ----
+
+// The turn that resumes the work: the engine frames the prompt under the plugin's name.
+const resumeTurn = async ($: any, model: string, turnId = 'r1') => {
+  await $.prompt.submit({ text: 'Rename the thirty call sites.', origin: { kind: 'plugin', name: 'context-guard' }, wait: false } as any)
+  await $.turn.start({ text: 'The context-guard plugin sent a message:\nRename the thirty call sites.\n\nAddress it.', turnId })
+  await request($, { turnId, index: 0, model })
+}
+
+for (const [from, to] of [['opus', 'haiku'], ['haiku', 'opus']] as const) {
+  test(`the turn that resumes the work runs on ${to}, which the agent asked for from ${from}, without a question`, async ($, on) => {
+    const current = `claude-${from}-5-5`
+    const { seen, auto } = engine(on, { cache: WARM_BIG, auto: { lastModel: current }, askedModel: { model: to, reason: 'what is left is of another size' }, pick: { model: 'sonnet', effort: 'medium' } })
+    await $.session.compact({ trigger: 'plugin', messages: SUMMARY } as any)
+    await resumeTurn($, current)
+    expect(seen.questions).toEqual([])
+    expect(seen.asks[0]).toContain(`model chosen by the agent: ${to}`)
+    expect(seen.steps[0]).toMatchObject({ model: to, effort: 'medium' })
+    expect(auto().history.at(-1)).toMatchObject({ wanted: 'sonnet', kept: to, source: 'agent', agentReason: 'what is left is of another size' })
+    expect(auto().isLowered).toBe(to === 'haiku')
+  })
+}
+
+test("after a move down the agent asked for, a notification stays there and the person's next prompt moves back up without a question", async ($, on) => {
+  const opts: Options = { cache: WARM_BIG, auto: { lastModel: OPUS }, askedModel: { model: 'haiku', reason: 'renames' }, pick: { model: 'opus', effort: 'high' } }
+  const { seen, auto, setCache, answered } = engine(on, opts)
+  await $.session.compact({ trigger: 'plugin', messages: SUMMARY } as any)
+  await resumeTurn($, OPUS)
+  setCache({ tokens: 60_000, isWarm: true })
+  answered('claude-haiku-5-5')
+  await sentTurn($, 'CI failed', NOTIFICATION, 't2')
+  expect(seen.steps[1]).toMatchObject({ model: 'claude-haiku-5-5' })
+  await mainTurn($, 'now design the eviction', 't3')
+  expect(seen.questions).toEqual([])
+  expect(seen.steps[2]).toMatchObject({ model: 'opus', effort: 'high' })
+  expect(auto().isLowered).toBe(false)
+})
+
+test('typed into the turn the agent moved down, a prompt that calls for more moves it back up', async ($, on) => {
+  const opts: Options = { cache: COMPACTED, auto: { lastModel: OPUS, isCompacted: true }, askedModel: { model: 'haiku', reason: 'renames' }, pick: HAIKU_PICK }
+  const { seen, setCache, answered } = engine(on, opts)
+  await resumeTurn($, OPUS)
+  setCache({ tokens: 60_000, isWarm: true })
+  answered('claude-haiku-5-5')
+  opts.pick = { model: 'opus', effort: 'high' }
+  await $.prompt.submit({ text: 'and rethink the module layout', ...COMPOSER, turnId: 'r1' } as any)
+  await request($, { turnId: 'r1', index: 1, model: OPUS })
+  expect(seen.steps.map(s => s.model)).toEqual(['haiku', 'opus'])
+})
+
+test("a pin of the person wins over the agent's request", async ($, on) => {
+  const pinned = engine(on, { cache: COMPACTED, auto: { lastModel: OPUS, pin: 'opus', isCompacted: true }, askedModel: { model: 'haiku', reason: 'renames' } })
+  await resumeTurn($, OPUS)
+  expect(pinned.seen.steps[0]).toMatchObject({ model: OPUS })
+  expect(pinned.auto().applied?.source).toBe('pin')
+})
+
+test('an excluded model the agent asks for moves to the nearest allowed one', async ($, on) => {
+  const { seen } = engine(on, { cache: COMPACTED, auto: { lastModel: 'claude-haiku-5-5', isCompacted: true }, askedModel: { model: 'fable', reason: 'a long proof' } })
+  await resumeTurn($, 'claude-haiku-5-5')
+  expect(seen.steps[0]).toMatchObject({ model: 'opus' })
+})
+
+test("without context-guard, or when it asks for no model, the turn that resumes keeps the model; another mod's prompt never reads its request", async ($, on) => {
+  const opts: Options = { cache: COMPACTED, auto: { lastModel: OPUS, isCompacted: true }, pick: HAIKU_PICK }
+  const { seen } = engine(on, opts)
+  await resumeTurn($, OPUS)
+  opts.askedModel = null
+  await resumeTurn($, OPUS, 'r2')
+  opts.askedModel = { model: 'haiku', reason: 'renames' }
+  await sentTurn($, 'CI passed', { kind: 'plugin', name: 'ci-watch' })
+  expect(seen.steps.map(s => s.model)).toEqual([OPUS, OPUS, OPUS])
+})
+
+// ---- The main thread told its model ----
+
+test('the main thread is told its model at the first turn, when it changes and after a compaction, never twice the same', async ($, on) => {
+  const opts: Options = { cache: SMALL, pick: { model: 'opus', effort: 'high' } }
+  const { seen } = engine(on, opts)
+  await mainTurn($, 'design it')
+  await request($, { turnId: 't1', index: 1 })
+  expect(seen.told).toHaveLength(1)
+  expect(seen.told[0]).toMatchObject({ step: 0 })
+  expect(seen.told[0]!.text).toContain('This conversation runs on Opus 5.5, effort high.')
+  opts.pick = HAIKU_PICK
+  await mainTurn($, 'list the files', 't2')
+  expect(seen.told.at(-1)!.text).toContain('This conversation runs on Haiku, effort low.')
+  await $.session.compact({ trigger: 'manual', messages: SUMMARY } as any)
+  await sentTurn($, 'CI passed', NOTIFICATION, 't3')
+  expect(seen.told).toHaveLength(3)
+})
+
+test('a subagent is told nothing', async ($, on) => {
+  const { seen } = engine(on, {})
+  await subagent($, OPUS)
+  expect(seen.told).toEqual([])
 })
 
 // ---- Subagents: picked by the classifier, else kept with what chose their model ----
