@@ -668,7 +668,7 @@ test('without the event, a first row the engine no longer reads on from is a com
   compactRows('summary', 'r5')
   setCache(COMPACTED)
   await sentTurn($, 'go on', NOTIFICATION, 't3', HAIKU)
-  expect(auto()).toMatchObject({ isCompacted: false, headRow: 'summary' })
+  expect(auto().headRow).toBe('summary')
   expect(seen.steps[2]).toMatchObject({ model: 'sonnet' })
   setCache(WARM_BIG)
   await sentTurn($, 'go on', NOTIFICATION, 't4', HAIKU)
@@ -700,12 +700,13 @@ test('another conversation (a /clear, a resume, a branch) is no compaction: it s
 })
 
 test('after the event, the history does not take the same compaction again', async ($, on) => {
-  const { auto, compactRows } = engine(on, { cache: WARM_BIG, rows: ['r1', 'r2'] })
+  const { auto, compactRows, setCache } = engine(on, { cache: WARM_BIG, rows: ['r1', 'r2'] })
   await $.prompt.submit({ text: 'go on', ...COMPOSER } as any)
   await $.session.compact({ trigger: 'manual', messages: SUMMARY } as any)
   compactRows('summary')
   await $.prompt.submit({ text: 'and then', ...COMPOSER } as any)
   expect(auto()).toMatchObject({ isCompacted: true, headRow: 'summary' })
+  setCache(WARM_BIG)
   await $.turn.start({ text: 'and then', turnId: 't1' })
   await request($, { turnId: 't1', index: 0 })
   // The pick ran on the cheap switch; the first row stands, so nothing marks it again.
@@ -788,6 +789,22 @@ test('right after a compaction, the first turn moves up without a question', asy
   expect(seen.asks).toHaveLength(1)
   expect(seen.asks[0]).toContain('model switch now: allowed to a stronger model only')
   expect(seen.steps[0]).toMatchObject({ model: 'opus', effort: 'high' })
+})
+
+test('after five weaker picks, a prompt typed right after a compaction is not asked about', async ($, on) => {
+  const { seen } = engine(on, { cache: WARM_BIG, auto: { lastModel: OPUS, history: WEAK(4) }, pick: HAIKU_PICK })
+  await $.session.compact({ trigger: 'manual', messages: SUMMARY } as any)
+  await mainTurn($, 'where is it?')
+  expect(seen.questions).toEqual([])
+  expect(seen.steps[0]).toMatchObject({ model: OPUS })
+})
+
+test('a first turn cut before its response does not let the next one lower the model', async ($, on) => {
+  const { seen } = engine(on, { cache: WARM_BIG, auto: { lastModel: OPUS }, pick: HAIKU_PICK })
+  await $.session.compact({ trigger: 'manual', messages: SUMMARY } as any)
+  await mainTurn($, 'go on')
+  await mainTurn($, 'where is it?', 't2')
+  expect(seen.steps.map(s => s.model)).toEqual([OPUS, OPUS])
 })
 
 // ---- The model the agent asks for with a compaction ----

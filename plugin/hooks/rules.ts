@@ -201,6 +201,25 @@ const isPerson = (e: Submitted) => (e.origin?.kind === 'composer' || e.origin?.k
 export const isWrittenByPerson = (e: Submitted): boolean =>
   !e.isMeta && (['composer', 'bridge', 'sdk'].includes(e.origin?.kind ?? '') || (e.origin?.kind === 'plugin' && e.origin.asUser === true))
 
+/**
+ * The waiting prompts a turn's text starts from, as [taken, left]. Several may
+ * start one turn, and the engine frames a mod's, so each is looked for on
+ * lines of its own, the longest first, and one found inside another does not
+ * count. When none is found, a hook rewrote the prompt: the oldest is taken.
+ */
+export const takePrompts = <P extends { text: string; isMidTurn?: boolean }>(waiting: readonly P[], turnText: string): [P[], P[]] => {
+  let rest = `\n${turnText}\n`
+  const taken: P[] = []
+  for (const p of [...waiting].sort((a, b) => b.text.length - a.text.length)) {
+    const at = rest.indexOf(`\n${p.text}\n`)
+    if (at < 0) continue
+    rest = `${rest.slice(0, at)}\n\0\n${rest.slice(at + p.text.length + 2)}`
+    taken.push(p)
+  }
+  if (taken.length === 0) taken.push(...waiting.filter(p => !p.isMidTurn).slice(0, 1))
+  return [taken, waiting.filter(p => !taken.includes(p))]
+}
+
 /** Whether a submitted prompt is the one context-guard resumes the work with, after the compaction the agent asked for. */
 export const isResumePrompt = (e: Submitted): boolean => e.origin?.kind === 'plugin' && e.origin.name === 'context-guard'
 

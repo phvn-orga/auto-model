@@ -57,6 +57,7 @@ import {
   stateText,
   switchRefusal,
   switchRoom,
+  takePrompts,
   whyText,
   topicsForClassifier,
   tierOf,
@@ -407,8 +408,9 @@ async function decide($: $, sessionModel: string, facts: CacheFacts, isMidTurn: 
   if (made) hasDecision = true
   await write($, x => ({
     ...x,
+    // A compaction counts until a response gives a size: a turn cut before it leaves the size unknown.
     // Asked again, the next turn still finds the person's prefix; and the compaction too, unless this decision moved a running turn's model.
-    ...(!isAgain ? { once: null, isCompacted: false } : isTurnRunning && isMoved ? { isCompacted: false } : {}),
+    ...(!isAgain ? { once: null, isCompacted: x.isCompacted && facts.ctxTokens === null } : isTurnRunning && isMoved ? { isCompacted: false } : {}),
     // What the turn calls for: a prompt typed into a running turn counts at that turn's level.
     ...(made ? { history: addDecision(x.history, made.decision, isReplacing) } : {}),
     // Down for the work the agent resumes, until the model moves again.
@@ -628,6 +630,8 @@ async function shiftFor($: $, s: AutoModelState, text: string, facts: CacheFacts
   early = { text, pick, isPlanMode: s.isPlanMode, room }
   if (!pick) return null
   const direction = shiftOf({ current, pick: pick.model, recent: wantedLately(s.history), topics, declined: s.declined })
+  // Just compacted: nothing to compact again, nor a size to ask about.
+  if (direction === 'down' && s.isCompacted && facts.ctxTokens === null) return null
   return direction && !room[direction] ? { direction, want: pick.model, current } : null
 }
 
@@ -655,8 +659,8 @@ export async function turnStart($: $, e: { text: string; agentId?: string }) {
 
 // The prompts this turn starts with, off the way: several may start one turn.
 async function takeComing($: $, text: string) {
-  const mine = coming.filter(c => text.includes(c.text))
-  coming = coming.filter(c => !mine.includes(c))
+  const [mine, left] = takePrompts(coming, text)
+  coming = left
   isPersons = mine.some(c => c.isPersons)
   asked = mine.find(c => c.asked)?.asked ?? null
   const once = mine.find(c => c.once)?.once
@@ -755,6 +759,12 @@ async function markCompacted($: $) {
 /** `session.compact`, once it ran: one of the main conversation, and not a precompute, compacted it. */
 export async function compacted($: $, e: { trigger: string; agentId?: string }, r: { skip?: string }) {
   if (e.agentId === undefined && e.trigger !== 'precompute' && r.skip === undefined) await markCompacted($)
+}
+
+/** `session.load`, once it ran: a rewind may have taken the line that told the model, under the same id. */
+export async function loaded($: $) {
+  await enterConversation($)
+  await patch($, { told: null })
 }
 
 // The first of these rows the engine still reads on from. After a compaction

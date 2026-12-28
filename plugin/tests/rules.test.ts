@@ -25,6 +25,7 @@ import {
   shouldHold,
   switchRefusal,
   switchRoom,
+  takePrompts,
   topicsForClassifier,
   topicsFrom,
   turnModel,
@@ -385,4 +386,16 @@ test('the subagents kept are the latest, each changed in place by its id', () =>
   const changed = putAgent(agents, { ...agent(10), model: 'haiku' })
   expect(changed).toHaveLength(AGENTS_KEEP)
   expect(changed.find(a => a.id === 'a10')?.model).toBe('haiku')
+})
+
+test('a turn takes the prompts it starts from: whole lines, the longest first, and the oldest when a hook rewrote it', () => {
+  const p = (text: string, isMidTurn = false) => ({ text, isMidTurn })
+  const [go, note] = [p('go'), p('CI passed\ngo\nall green')]
+  // A short prompt inside a longer one, or inside a word, is not its turn's.
+  expect(takePrompts([go, note], note.text)).toEqual([[note], [go]])
+  expect(takePrompts([go, p('categories')], 'categories')).toEqual([[p('categories')], [go]])
+  expect(takePrompts([go], 'The x plugin sent a message:\ngo\n\nAddress it.')).toEqual([[go], []])
+  expect(takePrompts([go, note], `${note.text}\ngo`)[0]).toHaveLength(2)
+  expect(takePrompts([p('typed', true), p('key 123'), go], 'key ***')).toEqual([[p('key 123')], [p('typed', true), go]])
+  expect(takePrompts([], 'x')).toEqual([[], []])
 })

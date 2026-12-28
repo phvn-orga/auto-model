@@ -13,6 +13,7 @@ import {
   closeWhy,
   compacted,
   enterConversation,
+  loaded,
   promptFailed,
   promptSubmit,
   readOptions,
@@ -47,10 +48,10 @@ export const register: Register = (on, options) => {
     return next(e)
   })
 
-  // A `/clear` or a resume: another conversation, which starts over.
+  // A `/clear` or a resume: another conversation, which starts over. A rewind: the same one, shorter.
   on('session.load', async ($, e, next) => {
     const r = await next(e)
-    if (r.skip === undefined) await enterConversation($)
+    if (r.skip === undefined) await loaded($).catch(() => undefined)
     return r
   })
 
