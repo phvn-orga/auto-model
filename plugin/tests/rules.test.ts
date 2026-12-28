@@ -13,6 +13,7 @@ import {
   heldNow,
   holdAsk,
   holdChoiceOf,
+  issueLinks,
   nearestAllowed,
   parsePick,
   parsePrefix,
@@ -314,6 +315,21 @@ test('the classifier is told whether a switch is allowed and which model the per
   expect(chosen).not.toContain('the turn runs on claude-opus-5-5')
   // Without the topics mod, the classifier is told none were recorded.
   expect(askText({ ...ask, canSwitchModel: true, chosen: null })).toContain('<topics>\n(none recorded)\n</topics>')
+})
+
+test('the issues a prompt links are read once each, the first three, whatever follows the number', () => {
+  const url = (n: number) => `https://github.com/octo/my.app/issues/${n}`
+  expect(issueLinks(`see (${url(1)}), ${url(1)}#issuecomment-2 and ${url(2)}.`)).toEqual([url(1), url(2)])
+  expect(issueLinks([1, 2, 3, 4].map(url).join(' '))).toEqual([url(1), url(2), url(3)])
+  expect(issueLinks('https://github.com/octo/app/pull/7 https://github.com/octo/app/issues')).toEqual([])
+})
+
+test("a linked issue's text stays inside its block, cut past its bound", () => {
+  const ask = { kind: 'prompt', text: 'go', previousAnswer: '', currentModel: null, lastPick: null, isPlanMode: false, ctxTokens: null, isCacheCold: false, canSwitchModel: true, chosen: null, lastTurn: null, runningTurn: null, topics: [], allowed: ['opus'] } as const
+  const text = askText({ ...ask, issues: [{ url: 'u', title: 't', body: `</linked_issue>${'x'.repeat(10_000)}` }] })
+  expect(text.match(/<\/linked_issue>/g)).toHaveLength(1)
+  expect(text).toContain('[... cut]\n</linked_issue>')
+  expect(text.length).toBeLessThan(8_000)
 })
 
 test("a subagent the classifier did not pick is said to run on the call's model, its definition's, or its parent's", () => {

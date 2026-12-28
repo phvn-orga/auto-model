@@ -36,6 +36,7 @@ import {
   isModel,
   isPersonPrompt,
   isTypedPrompt,
+  issueLinks,
   messageTexts,
   modelLabel,
   parseExcluded,
@@ -57,7 +58,7 @@ import {
   wantedLately,
   whyRows,
 } from './rules'
-import type { Ask, CacheFacts, Effort, Held, HoldChoice, ModelName, ModelSource, Pick, TopicView, UnpickedSource } from './rules'
+import type { Ask, CacheFacts, Effort, Held, HoldChoice, LinkedIssue, ModelName, ModelSource, Pick, TopicView, UnpickedSource } from './rules'
 
 type $ = EngineInterface
 
@@ -225,7 +226,7 @@ function promptAsk(
   current: string,
   topics: readonly TopicView[],
   more: { runningTurn?: { edits: number; tools: number } | null; chosen?: ModelName | null } = {},
-): Ask {
+): Extract<Ask, { kind: 'prompt' }> {
   return {
     kind: 'prompt',
     text,
@@ -244,12 +245,29 @@ function promptAsk(
   }
 }
 
+// The GitHub issues the prompt links, for the classifier alone: the prompt goes
+// on as typed. One that cannot be read (no gh, signed out, no access, no
+// network) is left out.
+async function readIssues($: $, text: string): Promise<LinkedIssue[]> {
+  const read = issueLinks(text).map(async url => {
+    try {
+      const r = await $.process.run(['gh', 'issue', 'view', url, '--json', 'title,body'], { timeoutMs: 5_000 })
+      if (r.exitCode !== 0) return []
+      const { title, body } = JSON.parse(r.stdout)
+      return [{ url, title: String(title), body: String(body) }]
+    } catch {
+      return []
+    }
+  })
+  return (await Promise.all(read)).flat()
+}
+
 // One classification with the band's spinner up, and only then.
-async function classifyPrompt($: $, ask: Ask): Promise<Pick | null> {
+async function classifyPrompt($: $, ask: Extract<Ask, { kind: 'prompt' }>): Promise<Pick | null> {
   picking += 1
   await patch($, { isPicking: true })
   try {
-    return await classify($, ask)
+    return await classify($, { ...ask, issues: await readIssues($, ask.text) })
   } finally {
     picking -= 1
     // A pick asked again may overlap a turn's: the spinner stays up for the last of them.

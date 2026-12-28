@@ -49,6 +49,8 @@ type Options = {
   toolUses?: { id: string; name: string; input: unknown }[]
   /** Why the engine refuses a compaction; absent, it compacts. */
   compactSkip?: string
+  /** What `gh issue view` gives: the issue, a failed exit, or `missing` when it cannot start. */
+  gh?: { title: string; body: string } | 'failed' | 'missing'
 }
 
 // What a compaction leaves: its summary, at least.
@@ -75,10 +77,18 @@ const engine = (on: any, opts: Options) => {
     filled: [] as string[],
     compactions: 0,
     loads: [] as any[],
+    commands: [] as (readonly string[])[],
     isPickingDuringAsk: [] as boolean[],
   }
   const clock = mock.clock(on, { now: NOW })
   on('session.id', () => ({ value: session }))
+  on('process.run', (_: any, e: any) => {
+    seen.commands.push(e.argv)
+    if (opts.gh === undefined || opts.gh === 'missing') throw new Error('gh: command not found')
+    const ran = { stderr: '', isStdoutTruncated: false, isStderrTruncated: false }
+    if (opts.gh === 'failed') return { value: { ...ran, exitCode: 1, stdout: '', stderr: 'gh auth login' } }
+    return { value: { ...ran, exitCode: 0, stdout: JSON.stringify(opts.gh) } }
+  })
   on('session.usage', () => {
     if (opts.usageFails) throw new Error('no measures')
     return {
@@ -188,6 +198,33 @@ test('on a small context the main turn takes the classifier model and effort', a
   expect(auto().applied).toEqual({ model: 'sonnet', effort: 'low', source: 'auto', isHeld: false })
   expect(auto().spent.calls).toBe(1)
 })
+
+const ISSUE_URL = 'https://github.com/octo/app/issues/6'
+
+test('a prompt linking a GitHub issue gives the classifier what it says, and goes on as typed', async ($, on) => {
+  const { seen } = engine(on, { cache: SMALL, gh: { title: 'Rework the sync engine', body: 'It loses writes, cause unknown.' } })
+  await mainTurn($, ISSUE_URL)
+  expect(seen.commands).toEqual([['gh', 'issue', 'view', ISSUE_URL, '--json', 'title,body']])
+  expect(seen.asks[0]).toContain(`<linked_issue url="${ISSUE_URL}">\nRework the sync engine\n\nIt loses writes, cause unknown.\n</linked_issue>`)
+  expect(seen.submitted).toEqual([ISSUE_URL])
+})
+
+test('a prompt linking no issue runs no command', async ($, on) => {
+  const { seen } = engine(on, { cache: SMALL })
+  await mainTurn($, 'review https://github.com/octo/app/pull/7')
+  expect(seen.commands).toEqual([])
+  expect(seen.asks[0]).not.toContain('<linked_issue')
+})
+
+for (const gh of ['failed', 'missing'] as const) {
+  test(`an issue that cannot be read (gh ${gh}) leaves the pick to the prompt alone`, async ($, on) => {
+    const { seen } = engine(on, { cache: SMALL, gh })
+    await mainTurn($, ISSUE_URL)
+    expect(seen.commands).toHaveLength(1)
+    expect(seen.asks[0]).not.toContain('<linked_issue')
+    expect(seen.steps[0]).toMatchObject({ model: 'sonnet', effort: 'low' })
+  })
+}
 
 test('the picking flag is up while the classifier runs, down once the model is chosen', async ($, on) => {
   const { seen, auto } = engine(on, { cache: SMALL })

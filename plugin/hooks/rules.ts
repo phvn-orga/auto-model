@@ -38,6 +38,8 @@ export const SWITCH_CONTEXT_LIMIT = 40_000
 export const ANSWER_TAIL = 1500
 /** How much of a prompt or a brief the classifier reads. */
 export const PROMPT_HEAD = 6000
+/** How many of the issues a prompt links are read for the classifier. */
+export const ISSUES_READ = 3
 
 export const isModel = (s: unknown): s is ModelName => typeof s === 'string' && (MODELS as readonly string[]).includes(s)
 export const isEffort = (s: unknown): s is Effort => typeof s === 'string' && (EFFORTS as readonly string[]).includes(s)
@@ -54,6 +56,12 @@ export const parsePrefix = (text: string): { model: ModelName | null; text: stri
   if (!m) return { model: null, text }
   return { model: m[1]!.toLowerCase() as ModelName, text: text.slice(m[0].length) }
 }
+
+/** The GitHub issues a text links: once each, the first ones only. */
+export const issueLinks = (text: string): string[] => [...new Set(text.match(/https:\/\/github\.com\/[\w.-]+\/[\w.-]+\/issues\/\d+/g))].slice(0, ISSUES_READ)
+
+/** An issue a prompt links, as `gh` reads it. */
+export type LinkedIssue = { url: string; title: string; body: string }
 
 /** The exclusions as stored (a list, or comma-separated text): the valid names, and those that are not. */
 export const parseExcluded = (value: unknown): { valid: ModelName[]; invalid: string[] } => {
@@ -296,6 +304,8 @@ export type Ask =
       runningTurn: { edits: number; tools: number } | null
       /** The topics mod's register, as topicsForClassifier gives it; empty without the mod. */
       topics: readonly TopicView[]
+      /** The GitHub issues the prompt links, those that could be read. */
+      issues?: readonly LinkedIssue[]
       allowed: readonly ModelName[]
     }
   | { kind: 'subagent'; text: string; description: string; subagentType: string; isFork: boolean; allowed: readonly ModelName[] }
@@ -334,11 +344,15 @@ export const askText = (a: Ask): string => {
       .join('\n')
       .replaceAll('</topics>', '<\\/topics>'),
   )
+  const issues = (a.issues ?? []).map(i =>
+    [`<linked_issue url="${attr(i.url)}">`, head(`${i.title}\n\n${i.body}`, PROMPT_HEAD).replaceAll('</linked_issue>', '<\\/linked_issue>'), `</linked_issue>`].join('\n'),
+  )
   return [
     `<request kind="prompt">`,
     `<prompt>`,
     head(a.text, PROMPT_HEAD) || '(empty: a continuation)',
     `</prompt>`,
+    ...issues,
     `<previous_answer_tail>`,
     a.previousAnswer.slice(-ANSWER_TAIL) || '(none)',
     `</previous_answer_tail>`,
