@@ -271,13 +271,13 @@ test('a reply that misses a field of the contract, or holds a value outside it, 
 })
 
 test('a switch is refused in the words shown to the person: the size, the compaction, or who wrote the prompt', () => {
-  expect(switchRefusal(facts({ ctxTokens: 346_000 }), turnFacts())).toBe('346k tokens in context, over the 40k a switch allows')
+  expect(switchRefusal(facts({ ctxTokens: 346_000 }), turnFacts())).toBe('346k tokens in context, over the 80k a switch allows')
   expect(switchRefusal(facts({ ctxTokens: null }), turnFacts({ isCompacted: true }))).toBe('a compaction does not lower the model')
   expect(switchRefusal(facts({ ctxTokens: 12_000 }), turnFacts({ isPersons: false }))).toBe('only a prompt of yours lowers the model')
 })
 
 const turnPick = (over: Partial<Pick> = {}): Pick => ({ size: 'small', model: 'sonnet', modelReason: 'a small fix', feasibility: 'switch', effort: 'medium', effortReason: 'little to weigh', ...over })
-const REFUSAL = '346k tokens in context, over the 40k a switch allows'
+const REFUSAL = '346k tokens in context, over the 80k a switch allows'
 
 test('a decision whose model runs is feasible, whatever the classifier said of it', () => {
   const r = decisionOf({ at: NOW, pick: turnPick({ feasibility: 'new' }), turn: { model: 'claude-sonnet-5-5', source: 'auto', isHeld: false }, refusal: REFUSAL, tokens: 12_000 })
@@ -343,13 +343,13 @@ test('the classifier is told whether a switch is allowed and which model the per
   expect(askText({ ...ask, room: FREE, chosen: null })).toContain('model switch now: allowed\n')
   expect(askText({ ...ask, room: UP_ONLY, chosen: null })).toContain('model switch now: allowed to a stronger model only, a weaker one is not: the turn runs on claude-opus-5-5\n')
   const held = askText({ ...ask, room: STUCK, chosen: null })
-  expect(held).toContain('model switch now: not allowed, the context is over the 40k tokens a switch allows: the turn runs on claude-opus-5-5')
+  expect(held).toContain('model switch now: not allowed, the context is over the 80k tokens a switch allows: the turn runs on claude-opus-5-5')
   expect(held).not.toContain('model chosen by the user')
   expect(askText({ ...ask, room: FREE, chosen: { model: 'haiku', by: 'user' } })).toContain('model chosen by the user: haiku, the turn runs on it whatever model you name')
   expect(askText({ ...ask, room: FREE, chosen: { model: 'haiku', by: 'agent' } })).toContain('model chosen by the agent: haiku')
   // Over the limit with a model chosen, one model alone is said to run the turn.
   const chosen = askText({ ...ask, room: STUCK, chosen: { model: 'haiku', by: 'user' } })
-  expect(chosen).toContain('model switch now: not allowed, the context is over the 40k tokens a switch allows\n')
+  expect(chosen).toContain('model switch now: not allowed, the context is over the 80k tokens a switch allows\n')
   expect(chosen).not.toContain('the turn runs on claude-opus-5-5')
   // Without the topics mod, the classifier is told none were recorded.
   expect(askText({ ...ask, room: FREE, chosen: null })).toContain('<topics>\n(none recorded)\n</topics>')

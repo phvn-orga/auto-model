@@ -274,7 +274,7 @@ test("on a warm, large context the model stays and only the effort follows, the 
   expect(seen.asks[0]).toContain('context: 150k tokens')
   expect(auto().applied?.isHeld).toBe(true)
   expect(auto().pick?.feasibility).toBe('keep')
-  expect(auto().history.at(-1)).toMatchObject({ wanted: 'sonnet', kept: 'opus', heldReason: '150k tokens in context, over the 40k a switch allows', effort: 'low', tokens: 150_000 })
+  expect(auto().history.at(-1)).toMatchObject({ wanted: 'sonnet', kept: 'opus', heldReason: '150k tokens in context, over the 80k a switch allows', effort: 'low', tokens: 150_000 })
 })
 
 test('a pinned model applies even on a warm cache, the effort staying the classifier one', async ($, on) => {
@@ -726,7 +726,7 @@ test('a notification after a compaction keeps the model, and so does the typed p
   await $.session.compact({ trigger: 'manual', messages: SUMMARY } as any)
   await sentTurn($, 'CI passed', NOTIFICATION)
   expect(seen.steps[0]).toMatchObject({ model: OPUS, effort: 'low' })
-  setCache({ tokens: 60_000, isWarm: true })
+  setCache({ tokens: 100_000, isWarm: true })
   await mainTurn($, 'ok, merge it', 't2')
   expect(seen.steps[1]).toMatchObject({ model: OPUS, effort: 'low' })
   expect(auto().history.map(d => d.kept)).toEqual(['opus', 'opus'])
@@ -835,7 +835,7 @@ test("after a move down the agent asked for, a notification stays there and the 
   const { seen, auto, setCache, answered } = engine(on, opts)
   await $.session.compact({ trigger: 'plugin', messages: SUMMARY } as any)
   await resumeTurn($, OPUS)
-  setCache({ tokens: 60_000, isWarm: true })
+  setCache({ tokens: 100_000, isWarm: true })
   answered('claude-haiku-5-5')
   await sentTurn($, 'CI failed', NOTIFICATION, 't2')
   expect(seen.steps[1]).toMatchObject({ model: 'claude-haiku-5-5' })
@@ -849,7 +849,7 @@ test('typed into the turn the agent moved down, a prompt that calls for more mov
   const opts: Options = { cache: COMPACTED, auto: { lastModel: OPUS, isCompacted: true }, askedModel: { model: 'haiku', reason: 'renames' }, pick: HAIKU_PICK }
   const { seen, setCache, answered } = engine(on, opts)
   await resumeTurn($, OPUS)
-  setCache({ tokens: 60_000, isWarm: true })
+  setCache({ tokens: 100_000, isWarm: true })
   answered('claude-haiku-5-5')
   opts.pick = { model: 'opus', effort: 'high' }
   await $.prompt.submit({ text: 'and rethink the module layout', ...COMPOSER, turnId: 'r1' } as any)
