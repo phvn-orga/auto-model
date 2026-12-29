@@ -35,9 +35,9 @@ The classifier's guide is versioned. Each pick records the guide version that ma
 
 | | Stronger model | Weaker model |
 |---|---|---|
-| Context under 40k tokens | applies | applies to your own prompts only |
-| Over 40k tokens, cache warm | asks you | asks you after five weaker picks in a row |
-| Over 40k tokens, cache cold | applies | never by itself |
+| Context under 80k tokens | applies | applies to your own prompts only |
+| Over 80k tokens, cache warm | asks you | asks you after five weaker picks in a row |
+| Over 80k tokens, cache cold | applies | never by itself |
 | First turn after a compaction | applies | never by itself |
 
 A question is only asked for a prompt you type. For any other (a notification, another mod's prompt), the model stays.
@@ -106,7 +106,7 @@ The types are in `plugin/types/index.d.ts`.
 - "Compact" and "New conversation" in a held prompt drop the prompt and send it again; the original is not kept in the history.
 - Of what a prompt links to, the classifier reads GitHub issues only, without their comments: not pull requests, not work items of other trackers.
 - The line that tells the main thread its model rides the request after the one that changed it. A turn of a single request leaves it to the next turn.
-- The 40k limit is lower than what a session with many plugins and connectors holds when it starts. In such a session, a switch is free on the first turn only.
+- A session that already holds more than 80k tokens when it starts gets a free switch on the first turn only.
 - Answering a held prompt from a phone through Remote Control has not been verified.
 - A resend that fails for a phone prompt is only reported in a toast, which the phone does not show.
 - The band row is drawn in the terminal only. Remote Control does not show it.

@@ -32,7 +32,7 @@ export const SIZES: readonly WorkSize[] = ['small', 'medium', 'large']
 export const FEASIBILITIES: readonly Feasibility[] = ['switch', 'keep', 'new']
 
 /** Past this much context, a model switch re-reads too much to pay for itself. */
-export const SWITCH_CONTEXT_LIMIT = 40_000
+export const SWITCH_CONTEXT_LIMIT = 80_000
 
 /** How much of the previous answer the classifier reads, so that "ok go ahead" is understood. */
 export const ANSWER_TAIL = 1500
