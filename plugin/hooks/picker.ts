@@ -381,12 +381,20 @@ async function decide($: $, sessionModel: string, facts: CacheFacts, isMidTurn: 
         ? { model: asked.model, source: 'agent' }
         : null
   if (!known && (turnText.trim() !== '' || !s.applied)) {
+    const by = chosen && ({ model: chosen.model, by: chosen.source === 'agent' ? 'agent' : 'user' } as const)
+    // A worker may already be on a model it cannot leave: the effort is then picked for that one.
+    const isBound = by !== null || !room.up || !room.down
     const ask: Ask = brief
-      ? { kind: 'subagent', text: brief.task, description: 'task from an Orca coordinator', subagentType: 'general-purpose', isFork: false, allowed: allowedModels(excluded) }
-      : promptAsk(s, turnText, facts, current, await readTopics($), room, {
-          runningTurn: isMidTurn || isInTurn ? turnCounts : null,
-          chosen: chosen && { model: chosen.model, by: chosen.source === 'agent' ? 'agent' : 'user' },
-        })
+      ? {
+          kind: 'subagent',
+          text: brief.task,
+          description: 'task from an Orca coordinator',
+          subagentType: 'general-purpose',
+          isFork: false,
+          ...(isBound ? { session: { currentModel: current, room, chosen: by } } : {}),
+          allowed: allowedModels(excluded),
+        }
+      : promptAsk(s, turnText, facts, current, await readTopics($), room, { runningTurn: isMidTurn || isInTurn ? turnCounts : null, chosen: by })
     raw = await classifyPrompt($, ask)
   }
   if (isAgain && !raw) {
@@ -606,12 +614,12 @@ export async function promptSubmit($: $, e: any, next: any) {
     early = null
     return withPrefix($, e, next)
   }
-  if (asking !== null) return join(e.text)
-  // Never held: nobody watches a worker's terminal to answer the question.
+  // Never held, nor joined to a held prompt: nobody watches a worker's terminal to answer the question.
   if (orcaBriefOf(e.text)) {
     early = null
     return goOn(e, next)
   }
+  if (asking !== null) return join(e.text)
   const facts = await readCacheFacts($)
   if (shouldHold(facts)) {
     early = null

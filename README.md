@@ -30,7 +30,7 @@ Linux and Windows are both supported.
 - Runs the turn that resumes the work after a compaction on the model the agent asked for, when the `context-guard` mod is installed (see below). It works without `context-guard`.
 - Draws one row above the prompt: the model and effort pill, a spinner while the classifier reads, and the reason once the pill is clicked. With a subagent's transcript open, the row shows that subagent's model and why.
 
-The classifier's guide is versioned. Each pick records the guide version that made it. The current guide (version 12) describes the 5.6 models.
+The classifier's guide is versioned. Each pick records the guide version that made it. The current guide (version 13) describes the 5.6 models.
 
 ### When the model changes
 
@@ -55,7 +55,7 @@ A worker started by [Orca](https://github.com/stablyai/orca)'s orchestration is 
 2. optionally, a `<pasted_content …>` tag
 3. `You are working inside Orca, a multi-agent IDE.`
 
-The task is what follows the line `=== TASK ===`. The classifier reads it alone, with the guide's rules for subagents. A prompt that only quotes a brief, or a brief without that line, is classified as a typed prompt. So is every other prompt of the session.
+The task is what follows the line `=== TASK ===`. The classifier reads it alone, with the guide's rules for subagents. A prompt that only quotes a brief, before or after words of yours, or a brief without that line is classified as a typed prompt. So is every other prompt of the session.
 
 - A brief is never held, since nobody watches a worker's terminal to answer. The model changes under the same limits as for your own prompts, and otherwise stays while the effort follows.
 - A model the coordinator named (`worker-start --model`) is pinned for the session. The effort stays automatic, even with `--effort`. A pin of yours wins, and `/auto-model auto` removes it.
@@ -110,7 +110,7 @@ Set them with `/config` or at install.
 
 For other mods, such as an Orca companion:
 
-- Noun `$.autoModel`, with `askAgain(): Promise<boolean>`. The classifier reads the last prompt again with the session as it stands. During a turn, that turn's next requests go out with the new decision, never lowered. Between two turns, the next turn with no prompt takes it. It returns whether it asked: not while a pick is under way, nor before a first prompt.
+- Noun `$.autoModel`, with `askAgain(): Promise<boolean>`. The classifier reads the last prompt again with the session as it stands (an Orca brief, on its task alone as the first time). During a turn, that turn's next requests go out with the new decision, never lowered. Between two turns, the next turn with no prompt takes it. It returns whether it asked: not while a pick is under way, nor before a first prompt.
 - State `{ plugin: 'auto-model', key: 'picker' }`: the pin, the `#` prefix, the last pick (size, model, effort, reasons, guide version), what the main thread runs on, the decision history, every subagent that ran (model, effort, who chose it and why), and what the classifier cost.
 
 The types are in `plugin/types/index.d.ts`.

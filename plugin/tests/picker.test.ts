@@ -240,6 +240,7 @@ test("an Orca worker's brief is classified as a subagent's, on its task alone, a
   expect(seen.asks[0]).toContain('<request kind="subagent">')
   expect(seen.asks[0]).toContain('>\nRename the flag in cli.ts.\n</brief>')
   expect(seen.asks[0]).not.toContain('Orca says how to report')
+  expect(seen.asks[0]).not.toContain('<session>')
   expect(seen.steps[0]).toMatchObject({ model: 'sonnet', effort: 'low' })
   expect(auto().history.at(-1)).toMatchObject({ wanted: 'sonnet', kept: 'sonnet', source: 'auto', isBrief: true })
   expect((await $.command.run({ command: 'auto-model', args: '' } as any)).text).toContain('sonnet low (medium, auto, delegated brief): a lookup')
@@ -273,14 +274,25 @@ for (const [name, cache] of [['warm', WARM_BIG], ['cold', COLD_BIG]] as const) {
     expect(seen.questions).toEqual([])
     expect(seen.steps[0]).toMatchObject({ model: OPUS, effort: 'low' })
     expect(auto().history.at(-1)).toMatchObject({ wanted: 'sonnet', kept: 'opus', isBrief: true })
+    expect(seen.asks[0]).toContain(`the turn runs on ${OPUS}`)
   })
 }
+
+test('a brief that comes while a prompt waits on its question goes on by itself', async ($, on) => {
+  let sent: Promise<unknown> | undefined
+  const brief = orcaBrief('Rename the flag.')
+  const { seen } = engine(on, { cache: COLD_BIG, answer: async () => ((sent = $.prompt.submit({ text: brief, ...COMPOSER })), await sent, 'Cancel') })
+  await $.prompt.submit({ text: 'and the docs?', ...COMPOSER })
+  expect(seen.submitted).toEqual([brief])
+  expect(seen.filled).toEqual(['and the docs?'])
+})
 
 test('the model an Orca coordinator named for its worker holds as a pin, which the person can take off', async ($, on) => {
   const { seen, auto } = engine(on, { cache: SMALL })
   await mainTurn($, orcaBrief('Rename the flag.', 'Configured model=claude-opus-5-5 effort=high. If asked, quote these settings without guessing.'))
   expect(seen.steps[0]).toMatchObject({ model: OPUS, effort: 'low' })
   expect(auto()).toMatchObject({ pin: 'opus', applied: { source: 'pin' } })
+  expect(seen.asks[0]).toContain('model chosen by the user: opus')
   await mainTurn($, 'go on', 't2')
   expect(seen.steps[1]).toMatchObject({ model: OPUS })
   await $.command.run({ command: 'auto-model', args: 'auto' } as any)

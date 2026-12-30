@@ -378,6 +378,9 @@ test('an Orca brief is read as its task alone, with or without the opening line 
 test('a prompt that quotes a brief, or a brief whose wording changed, is not one', () => {
   const brief = `${LEAD}${instructions()}=== TASK ===\n${TASK}`
   expect(orcaBriefOf(`Why did this worker stop?\n\n${brief}`)).toBe(null)
+  const pasted = `${LEAD}<pasted_content id="1">\n${instructions()}=== TASK ===\n${TASK}\n</pasted_content id="1">`
+  expect(orcaBriefOf(pasted)?.task).toBe(TASK)
+  expect(orcaBriefOf(`${pasted}\n\nWhy did this worker stop?`)).toBe(null)
   expect(orcaBriefOf(brief.replace('=== TASK ===\n', ''))).toBe(null)
   expect(orcaBriefOf(brief.replace('=== TASK ===', 'see === TASK ==='))).toBe(null)
   expect(orcaBriefOf(brief.replace('a multi-agent IDE', 'an IDE for agents'))).toBe(null)

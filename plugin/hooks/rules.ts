@@ -63,20 +63,22 @@ export const issueLinks = (text: string): string[] => [...new Set(text.match(/ht
 // How Orca opens the brief it types into a worker's terminal: a line of its
 // own, the engine's paste tag, then the instructions every worker gets, up to
 // the line that starts the task. Orca recognises its briefs the same way
-// (findOrcaDispatchPreambleStart). Held to the start: a prompt that quotes a
-// brief is not one.
+// (findOrcaDispatchPreambleStart). Held to the start, and a paste to the end
+// too: a prompt that quotes a brief is not one.
 const ORCA_BRIEF =
-  /^\s*(?:Please carry out this task from my Orca coordinator by following the brief I pasted below\.\s*)?(<pasted_content[^>]*>\s*)?(You are working inside Orca, a multi-agent IDE\.[\s\S]*?)\n=== TASK ===\r?\n([\s\S]*)$/
-const PASTE_END = /\s*<\/pasted_content[^>]*>\s*$/
+  /^(?:Please carry out this task from my Orca coordinator by following the brief I pasted below\.\s*)?(<pasted_content[^>]*>\s*)?(You are working inside Orca, a multi-agent IDE\.[\s\S]*?)\n=== TASK ===\r?\n([\s\S]*)$/
+const PASTE_END = /<\/pasted_content[^<>]*>$/
 
 /** The task an Orca coordinator delegates to this session; `model`: the one it named for the worker, null when it named none. */
 export type OrcaBrief = { task: string; model: ModelName | null }
 
 /** A prompt read as an Orca worker's brief; null for any other, one whose wording changed included. */
 export const orcaBriefOf = (text: string): OrcaBrief | null => {
-  const m = ORCA_BRIEF.exec(text)
+  const m = ORCA_BRIEF.exec(text.trim())
   if (!m) return null
   const [, paste, instructions = '', rest = ''] = m
+  // Words typed after the paste are the person's, about the brief.
+  if (paste && !PASTE_END.test(rest)) return null
   const task = (paste ? rest.replace(PASTE_END, '') : rest).trim()
   if (task === '') return null
   // A worker shown as a chat is told the model its chat opened on, whoever chose it: only a terminal's was named.
@@ -380,20 +382,24 @@ export const raisePick = (pick: Pick, running: { model: string; effort: string |
   return { ...pick, model, effort }
 }
 
+/** What the classifier is told of the model that will run, so it picks the effort for it. */
+export type SwitchFacts = {
+  currentModel: string | null
+  room: SwitchRoom
+  /** The model the person or the agent chose (a pin, a `#` prefix, a compaction's request): the turn runs on it whatever the classifier names. */
+  chosen: { model: ModelName; by: 'user' | 'agent' } | null
+}
+
 /** What the classifier reads beside the guide, as one user message. */
 export type Ask =
-  | {
+  | (SwitchFacts & {
       kind: 'prompt'
       text: string
       previousAnswer: string
-      currentModel: string | null
       lastPick: Pick | null
       isPlanMode: boolean
       ctxTokens: number | null
       isCacheCold: boolean
-      room: SwitchRoom
-      /** The model the person or the agent chose (a pin, a `#` prefix, a compaction's request): the turn runs on it whatever the classifier names. */
-      chosen: { model: ModelName; by: 'user' | 'agent' } | null
       lastTurn: { edits: number; tools: number } | null
       /** The turn still running when the prompt was typed, with what it did so far; null between turns. */
       runningTurn: { edits: number; tools: number } | null
@@ -402,19 +408,24 @@ export type Ask =
       /** The GitHub issues the prompt links, those that could be read. */
       issues?: readonly LinkedIssue[]
       allowed: readonly ModelName[]
-    }
-  | { kind: 'subagent'; text: string; description: string; subagentType: string; isFork: boolean; issues?: readonly LinkedIssue[]; allowed: readonly ModelName[] }
+    })
+  | { kind: 'subagent'; text: string; description: string; subagentType: string; isFork: boolean; issues?: readonly LinkedIssue[]; session?: SwitchFacts; allowed: readonly ModelName[] }
 
 const head = (s: string, n: number) => (s.length <= n ? s : `${s.slice(0, n)}\n[... cut]`)
 const attr = (s: string) => s.replace(/["<>\n]/g, ' ')
 
-const switchText = (a: Extract<Ask, { kind: 'prompt' }>): string => {
+const switchText = (a: SwitchFacts): string => {
   if (a.room.up && a.room.down) return 'allowed'
   const stays = a.chosen ? '' : `: the turn runs on ${a.currentModel ?? 'the current model'}`
   return a.room.up
     ? `allowed to a stronger model only, a weaker one is not${stays}`
     : `not allowed, the context is over the ${thousands(SWITCH_CONTEXT_LIMIT)} tokens a switch allows${stays}`
 }
+
+const switchLines = (a: SwitchFacts): string[] => [
+  `model switch now: ${switchText(a)}`,
+  ...(a.chosen ? [`model chosen by the ${a.chosen.by}: ${a.chosen.model}, the turn runs on it whatever model you name`] : []),
+]
 
 export const askText = (a: Ask): string => {
   const issues = (a.issues ?? []).map(i =>
@@ -427,6 +438,7 @@ export const askText = (a: Ask): string => {
       head(a.text, PROMPT_HEAD),
       `</brief>`,
       ...issues,
+      ...(a.session ? [`<session>`, `current model: ${a.session.currentModel ?? 'unknown'}`, ...switchLines(a.session), `</session>`] : []),
       `<allowed_models>${a.allowed.join(', ')}</allowed_models>`,
       `</request>`,
     ].join('\n')
@@ -437,8 +449,7 @@ export const askText = (a: Ask): string => {
     `plan mode: ${a.isPlanMode ? 'on' : 'off'}`,
     `context: ${a.ctxTokens === null ? 'unknown' : `${Math.round(a.ctxTokens / 1000)}k tokens`}`,
     `prompt cache: ${a.isCacheCold ? 'cold' : 'warm'}`,
-    `model switch now: ${switchText(a)}`,
-    ...(a.chosen ? [`model chosen by the ${a.chosen.by}: ${a.chosen.model}, the turn runs on it whatever model you name`] : []),
+    ...switchLines(a),
     `previous turn: ${a.lastTurn ? `${a.lastTurn.edits} file edits, ${a.lastTurn.tools} tool calls` : 'none'}`,
     ...(a.runningTurn ? [`typed during a running turn: yes, ${a.runningTurn.edits} file edits and ${a.runningTurn.tools} tool calls so far`] : []),
   ]
