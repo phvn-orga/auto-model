@@ -21,6 +21,7 @@ Linux and Windows are both supported.
 
 - Picks the model (`haiku`, `sonnet`, `opus`, `fable`) and the effort (`low` to `max`) of each prompt, with a one-line reason for each.
 - Reads the GitHub issues a prompt links (the first three) with `gh`, and gives their title and body to the classifier. The prompt goes on as typed. An issue that cannot be read (`gh` missing or signed out, no access, no network) is left out of the pick.
+- Reads the brief an Orca worker receives as a subagent's brief, on its task alone (see below).
 - Keeps the prompt cache in mind. Each model has its own cache, so a switch re-reads the whole context. When the classifier's model cannot apply (see below), the current model stays and only the effort moves.
 - Tells the main thread which model it runs on: at the first turn, each time the model changes, and again after a compaction. The line joins the end of the conversation, so the prompt cache holds.
 - Holds a typed prompt when the cache is cold and the context is large, and asks what to do with it (see below).
@@ -29,7 +30,7 @@ Linux and Windows are both supported.
 - Runs the turn that resumes the work after a compaction on the model the agent asked for, when the `context-guard` mod is installed (see below). It works without `context-guard`.
 - Draws one row above the prompt: the model and effort pill, a spinner while the classifier reads, and the reason once the pill is clicked. With a subagent's transcript open, the row shows that subagent's model and why.
 
-The classifier's guide is versioned. Each pick records the guide version that made it. The current guide (version 12) describes the 5.6 models.
+The classifier's guide is versioned. Each pick records the guide version that made it. The current guide (version 13) describes the 5.6 models.
 
 ### When the model changes
 
@@ -45,6 +46,20 @@ A question is only asked for a prompt you type. For any other (a notification, a
 You can always choose the model: a pin, a `#` prefix, or the answer to a held prompt.
 
 The agent can choose it too, when it asks `context-guard` for a compaction. The turn that resumes the work then runs on that model, up or down, without a question. An excluded model moves to the nearest allowed one, and your pin wins. After a move down, your prompts can move the session back up without a question. The history of decisions says that the agent asked, and why.
+
+### Orca workers
+
+A worker started by [Orca](https://github.com/stablyai/orca)'s orchestration is a session of its own, and Orca types its brief into it as a person would. The mod recognises that brief by the fixed text Orca opens it with, from the start of the prompt:
+
+1. optionally, `Please carry out this task from my Orca coordinator by following the brief I pasted below.`
+2. optionally, a `<pasted_content …>` tag
+3. `You are working inside Orca, a multi-agent IDE.`
+
+The task is what follows the line `=== TASK ===`. The classifier reads it alone, with the guide's rules for subagents. A prompt that only quotes a brief, before or after words of yours, or a brief without that line is classified as a typed prompt. So is every other prompt of the session.
+
+- A brief is never held, since nobody watches a worker's terminal to answer. The model changes under the same limits as for your own prompts, and otherwise stays while the effort follows.
+- A model the coordinator named (`worker-start --model`) is pinned for the session. The effort stays automatic, even with `--effort`. A pin of yours wins, and `/auto-model auto` removes it.
+- The history of decisions, which `/auto-model` lists, marks the prompt as a delegated brief.
 
 ### Held prompts
 
@@ -95,7 +110,7 @@ Set them with `/config` or at install.
 
 For other mods, such as an Orca companion:
 
-- Noun `$.autoModel`, with `askAgain(): Promise<boolean>`. The classifier reads the last prompt again with the session as it stands. During a turn, that turn's next requests go out with the new decision, never lowered. Between two turns, the next turn with no prompt takes it. It returns whether it asked: not while a pick is under way, nor before a first prompt.
+- Noun `$.autoModel`, with `askAgain(): Promise<boolean>`. The classifier reads the last prompt again with the session as it stands (an Orca brief, on its task alone as the first time). During a turn, that turn's next requests go out with the new decision, never lowered. Between two turns, the next turn with no prompt takes it. It returns whether it asked: not while a pick is under way, nor before a first prompt.
 - State `{ plugin: 'auto-model', key: 'picker' }`: the pin, the `#` prefix, the last pick (size, model, effort, reasons, guide version), what the main thread runs on, the decision history, every subagent that ran (model, effort, who chose it and why), and what the classifier cost.
 
 The types are in `plugin/types/index.d.ts`.
@@ -105,6 +120,8 @@ The types are in `plugin/types/index.d.ts`.
 - The classifier needs one Haiku call per prompt. Its cost is tracked in the state and shown by `/auto-model`.
 - "Compact" and "New conversation" in a held prompt drop the prompt and send it again; the original is not kept in the history.
 - Of what a prompt links to, the classifier reads GitHub issues only, without their comments: not pull requests, not work items of other trackers.
+- On Windows, Orca types a command that fetches the brief instead of the brief. That prompt is classified as a typed one: fetching the brief from the mod would mark it as read by the worker.
+- A worker shown as a chat in Orca is told the model its chat opened on, whoever chose it, so a model its coordinator named is not pinned there.
 - The line that tells the main thread its model rides the request after the one that changed it. A turn of a single request leaves it to the next turn.
 - A session that already holds more than 80k tokens when it starts gets a free switch on the first turn only.
 - Answering a held prompt from a phone through Remote Control has not been verified.

@@ -4,7 +4,7 @@
 // mark, it never enters the conversation. Raise GUIDE_VERSION with each change, so a
 // pick's reason says which guide made it.
 
-export const GUIDE_VERSION = 12
+export const GUIDE_VERSION = 13
 
 export const GUIDE = `You route requests in a Claude Code session to the cheapest model and effort that will do the job well. You decide in four steps, in this order, and answer with one JSON object whose fields follow them: {"size": ..., "model": ..., "modelReason": ..., "feasibility": ..., "effort": ..., "effortReason": ...}.
 
@@ -16,7 +16,7 @@ export const GUIDE = `You route requests in a Claude Code session to the cheapes
    - "switch": the model you named is the current model's family, or the session says a model switch to it is allowed (it may allow a stronger model only).
    - "keep": the session says that switch is not allowed, and the current model can do the work: it stays.
    - "new": that switch is not allowed and the current model is the wrong one for what comes (large work on a weak model, or a long run of small work on a costly one): a new conversation, which starts on the model you named, is worth suggesting. The current model still runs this turn.
-   A subagent brief is always "switch": a subagent starts with no context.
+   A subagent brief without <session> facts is always "switch": a subagent starts with no context.
 4. effort: for the model that actually runs the turn, not the ideal one. That is the model you named when feasibility is "switch", the current model when it is "keep" or "new", and the chosen model when the session names one (chosen by the user, or by the agent for the work it resumes). A stronger model than the work calls for needs less effort, a weaker one more. effortReason: one short sentence saying why this effort on that model.
 
 The user may pin the model, never the effort: with a chosen model you still name the ideal model and its reason, and the effort is yours, for the model chosen.

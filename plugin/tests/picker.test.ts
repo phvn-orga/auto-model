@@ -227,6 +227,86 @@ test('on a small context the main turn takes the classifier model and effort', a
 
 const ISSUE_URL = 'https://github.com/octo/app/issues/6'
 
+// What Orca types into a worker's terminal. `identity`: a line it adds about the worker.
+const orcaBrief = (task: string, identity = '') =>
+  `Please carry out this task from my Orca coordinator by following the brief I pasted below. \n\n<pasted_content id="3f3b">\nYou are working inside Orca, a multi-agent IDE. You are a dispatched worker.\n${identity}\n${'Orca says how to report. '.repeat(300)}\n\n=== TASK ===\n${task}\n</pasted_content id="3f3b">\n`
+
+test("an Orca worker's brief is classified as a subagent's, on its task alone, and goes on as typed", async ($, on) => {
+  const { seen, auto } = engine(on, { cache: {} })
+  const brief = orcaBrief('Rename the flag in cli.ts.')
+  await mainTurn($, brief)
+  expect(seen.submitted).toEqual([brief])
+  expect(seen.asks).toHaveLength(1)
+  expect(seen.asks[0]).toContain('<request kind="subagent">')
+  expect(seen.asks[0]).toContain('>\nRename the flag in cli.ts.\n</brief>')
+  expect(seen.asks[0]).not.toContain('Orca says how to report')
+  expect(seen.asks[0]).not.toContain('<session>')
+  expect(seen.steps[0]).toMatchObject({ model: 'sonnet', effort: 'low' })
+  expect(auto().history.at(-1)).toMatchObject({ wanted: 'sonnet', kept: 'sonnet', source: 'auto', isBrief: true })
+  expect((await $.command.run({ command: 'auto-model', args: '' } as any)).text).toContain('sonnet low (medium, auto, delegated brief): a lookup')
+})
+
+test("a later prompt in a worker's session is classified as a typed prompt", async ($, on) => {
+  const { seen, auto } = engine(on, { cache: SMALL })
+  await mainTurn($, orcaBrief('Rename the flag.'))
+  await mainTurn($, 'why this name?', 't2')
+  expect(seen.asks[1]).toContain('<request kind="prompt">')
+  expect(auto().history.at(-1)).not.toHaveProperty('isBrief')
+})
+
+test('a brief whose task marker is gone is classified as a typed prompt', async ($, on) => {
+  const { seen, auto } = engine(on, { cache: SMALL })
+  await mainTurn($, orcaBrief('Rename the flag.').replace('=== TASK ===', '--- TASK ---'))
+  expect(seen.asks[0]).toContain('<request kind="prompt">')
+  expect(auto().applied).toMatchObject({ model: 'sonnet' })
+})
+
+test('a brief linking a GitHub issue gives the classifier what it says', async ($, on) => {
+  const { seen } = engine(on, { cache: SMALL, gh: { title: 'Rework the sync engine', body: 'It loses writes.' } })
+  await mainTurn($, orcaBrief(`Do ${ISSUE_URL}`))
+  expect(seen.asks[0]).toContain(`</brief>\n<linked_issue url="${ISSUE_URL}">\nRework the sync engine\n\nIt loses writes.\n</linked_issue>`)
+})
+
+for (const [name, cache] of [['warm', WARM_BIG], ['cold', COLD_BIG]] as const) {
+  test(`a second brief over a large ${name} context is never held: the model stays, the effort follows`, async ($, on) => {
+    const { seen, auto } = engine(on, { cache, auto: { lastModel: OPUS } })
+    await mainTurn($, orcaBrief('Rename the flag.'))
+    expect(seen.questions).toEqual([])
+    expect(seen.steps[0]).toMatchObject({ model: OPUS, effort: 'low' })
+    expect(auto().history.at(-1)).toMatchObject({ wanted: 'sonnet', kept: 'opus', isBrief: true })
+    expect(seen.asks[0]).toContain(`the turn runs on ${OPUS}`)
+  })
+}
+
+test('a brief that comes while a prompt waits on its question goes on by itself', async ($, on) => {
+  let sent: Promise<unknown> | undefined
+  const brief = orcaBrief('Rename the flag.')
+  const { seen } = engine(on, { cache: COLD_BIG, answer: async () => ((sent = $.prompt.submit({ text: brief, ...COMPOSER })), await sent, 'Cancel') })
+  await $.prompt.submit({ text: 'and the docs?', ...COMPOSER })
+  expect(seen.submitted).toEqual([brief])
+  expect(seen.filled).toEqual(['and the docs?'])
+})
+
+test('the model an Orca coordinator named for its worker holds as a pin, which the person can take off', async ($, on) => {
+  const { seen, auto } = engine(on, { cache: SMALL })
+  await mainTurn($, orcaBrief('Rename the flag.', 'Configured model=claude-opus-5-5 effort=high. If asked, quote these settings without guessing.'))
+  expect(seen.steps[0]).toMatchObject({ model: OPUS, effort: 'low' })
+  expect(auto()).toMatchObject({ pin: 'opus', applied: { source: 'pin' } })
+  expect(seen.asks[0]).toContain('model chosen by the user: opus')
+  await mainTurn($, 'go on', 't2')
+  expect(seen.steps[1]).toMatchObject({ model: OPUS })
+  await $.command.run({ command: 'auto-model', args: 'auto' } as any)
+  await mainTurn($, 'go on', 't3')
+  expect(seen.steps[2]).toMatchObject({ model: 'sonnet' })
+})
+
+test("the person's own pin wins over the model a coordinator named", async ($, on) => {
+  const { seen, auto } = engine(on, { cache: SMALL, auto: { pin: 'haiku' } })
+  await mainTurn($, orcaBrief('Rename the flag.', 'Configured model=claude-opus-5-5.'))
+  expect(seen.steps[0]).toMatchObject({ model: 'haiku' })
+  expect(auto().pin).toBe('haiku')
+})
+
 test('a prompt linking a GitHub issue gives the classifier what it says, and goes on as typed', async ($, on) => {
   const { seen } = engine(on, { cache: SMALL, gh: { title: 'Rework the sync engine', body: 'It loses writes, cause unknown.' } })
   await mainTurn($, ISSUE_URL)

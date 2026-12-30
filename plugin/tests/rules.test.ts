@@ -15,6 +15,7 @@ import {
   holdChoiceOf,
   issueLinks,
   nearestAllowed,
+  orcaBriefOf,
   parsePick,
   parsePrefix,
   pickSchema,
@@ -360,6 +361,41 @@ test('the issues a prompt links are read once each, the first three, whatever fo
   expect(issueLinks(`see (${url(1)}), ${url(1)}#issuecomment-2 and ${url(2)}.`)).toEqual([url(1), url(2)])
   expect(issueLinks([1, 2, 3, 4].map(url).join(' '))).toEqual([url(1), url(2), url(3)])
   expect(issueLinks('https://github.com/octo/app/pull/7 https://github.com/octo/app/issues')).toEqual([])
+})
+
+const LEAD = 'Please carry out this task from my Orca coordinator by following the brief I pasted below. \n\n'
+const instructions = (identity = '') => `You are working inside Orca, a multi-agent IDE. You are a dispatched worker.\nYour task ID is: task_1\n${identity}\nFinish with one worker_done.\n\n`
+const TASK = 'Rename the flag.\n\nThen run its tests.'
+
+test('an Orca brief is read as its task alone, with or without the opening line and the paste tag', () => {
+  const bare = `${instructions()}=== TASK ===\n${TASK}`
+  const pasted = `<pasted_content id="3f3b">\n${bare}\n</pasted_content id="3f3b">\n`
+  for (const text of [bare, `${LEAD}${bare}`, pasted, `${LEAD}${pasted}`, `${LEAD}${pasted}`.replaceAll('\n', '\r\n')]) {
+    expect(orcaBriefOf(text)?.task.replaceAll('\r', '')).toBe(TASK)
+  }
+})
+
+test('a prompt that quotes a brief, or a brief whose wording changed, is not one', () => {
+  const brief = `${LEAD}${instructions()}=== TASK ===\n${TASK}`
+  expect(orcaBriefOf(`Why did this worker stop?\n\n${brief}`)).toBe(null)
+  const pasted = `${LEAD}<pasted_content id="1">\n${instructions()}=== TASK ===\n${TASK}\n</pasted_content id="1">`
+  expect(orcaBriefOf(pasted)?.task).toBe(TASK)
+  expect(orcaBriefOf(`${pasted}\n\nWhy did this worker stop?`)).toBe(null)
+  expect(orcaBriefOf(brief.replace('=== TASK ===\n', ''))).toBe(null)
+  expect(orcaBriefOf(brief.replace('=== TASK ===', 'see === TASK ==='))).toBe(null)
+  expect(orcaBriefOf(brief.replace('a multi-agent IDE', 'an IDE for agents'))).toBe(null)
+  expect(orcaBriefOf(`${instructions()}=== TASK ===\n`)).toBe(null)
+})
+
+test('a brief gives the model its coordinator named, but not the one a chat opened on', () => {
+  const brief = (identity: string, task = TASK) => orcaBriefOf(`${instructions(identity)}=== TASK ===\n${task}`)?.model
+  const configured = 'Configured model=claude-sonnet-5-6 effort=high. If asked, quote these settings without guessing.'
+  expect(brief(configured)).toBe('sonnet')
+  expect(brief('')).toBe(null)
+  expect(brief('Configured model=some/other. If asked, quote these settings without guessing.')).toBe(null)
+  expect(brief(`Your Orca session ID is: orca_session_id:1\n${configured}`)).toBe(null)
+  // The task's own text names nothing.
+  expect(brief('', configured)).toBe(null)
 })
 
 test("a linked issue's text stays inside its block, cut past its bound", () => {
