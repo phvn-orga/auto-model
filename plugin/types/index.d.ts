@@ -55,6 +55,8 @@ export type AutoModelDecision = {
   source: AutoModelSource
   /** Why the agent asked for `kept`, in its words; present when `source` is `agent`. */
   agentReason?: string
+  /** Present when the prompt was the brief of an Orca worker, classified as a subagent's. */
+  isBrief?: true
   /** The tokens in context when it was made; null when unknown. */
   tokens: number | null
 }
@@ -87,7 +89,7 @@ export type AutoModelAgent = {
 export type AutoModelState = {
   /** The conversation this state belongs to (`$.session.id()`); null before the first start. */
   session: string | null
-  /** The model the person pinned for the session (`/auto-model <model>`); the effort stays the classifier's. */
+  /** The model the person pinned for the session (`/auto-model <model>`), or the one an Orca coordinator named for this worker; the effort stays the classifier's. */
   pin: AutoModelFamily | null
   /** The model a `#<model>` prefix named, for the next main turn alone. */
   once: AutoModelFamily | null

@@ -60,6 +60,30 @@ export const parsePrefix = (text: string): { model: ModelName | null; text: stri
 /** The GitHub issues a text links: once each, the first ones only. */
 export const issueLinks = (text: string): string[] => [...new Set(text.match(/https:\/\/github\.com\/[\w.-]+\/[\w.-]+\/issues\/\d+/g))].slice(0, ISSUES_READ)
 
+// How Orca opens the brief it types into a worker's terminal: a line of its
+// own, the engine's paste tag, then the instructions every worker gets, up to
+// the line that starts the task. Orca recognises its briefs the same way
+// (findOrcaDispatchPreambleStart). Held to the start: a prompt that quotes a
+// brief is not one.
+const ORCA_BRIEF =
+  /^\s*(?:Please carry out this task from my Orca coordinator by following the brief I pasted below\.\s*)?(<pasted_content[^>]*>\s*)?(You are working inside Orca, a multi-agent IDE\.[\s\S]*?)\n=== TASK ===\r?\n([\s\S]*)$/
+const PASTE_END = /\s*<\/pasted_content[^>]*>\s*$/
+
+/** The task an Orca coordinator delegates to this session; `model`: the one it named for the worker, null when it named none. */
+export type OrcaBrief = { task: string; model: ModelName | null }
+
+/** A prompt read as an Orca worker's brief; null for any other, one whose wording changed included. */
+export const orcaBriefOf = (text: string): OrcaBrief | null => {
+  const m = ORCA_BRIEF.exec(text)
+  if (!m) return null
+  const [, paste, instructions = '', rest = ''] = m
+  const task = (paste ? rest.replace(PASTE_END, '') : rest).trim()
+  if (task === '') return null
+  // A worker shown as a chat is told the model its chat opened on, whoever chose it: only a terminal's was named.
+  const isChat = /^Your Orca session ID is: /m.test(instructions)
+  return { task, model: isChat ? null : familyOf(/^Configured model=(\S+)/m.exec(instructions)?.[1]) }
+}
+
 /** An issue a prompt links, as `gh` reads it. */
 export type LinkedIssue = { url: string; title: string; body: string }
 
@@ -379,7 +403,7 @@ export type Ask =
       issues?: readonly LinkedIssue[]
       allowed: readonly ModelName[]
     }
-  | { kind: 'subagent'; text: string; description: string; subagentType: string; isFork: boolean; allowed: readonly ModelName[] }
+  | { kind: 'subagent'; text: string; description: string; subagentType: string; isFork: boolean; issues?: readonly LinkedIssue[]; allowed: readonly ModelName[] }
 
 const head = (s: string, n: number) => (s.length <= n ? s : `${s.slice(0, n)}\n[... cut]`)
 const attr = (s: string) => s.replace(/["<>\n]/g, ' ')
@@ -393,12 +417,16 @@ const switchText = (a: Extract<Ask, { kind: 'prompt' }>): string => {
 }
 
 export const askText = (a: Ask): string => {
+  const issues = (a.issues ?? []).map(i =>
+    [`<linked_issue url="${attr(i.url)}">`, head(`${i.title}\n\n${i.body}`, PROMPT_HEAD).replaceAll('</linked_issue>', '<\\/linked_issue>'), `</linked_issue>`].join('\n'),
+  )
   if (a.kind === 'subagent') {
     return [
       `<request kind="subagent">`,
       `<brief description="${attr(a.description)}" type="${attr(a.subagentType)}"${a.isFork ? ' fork="true"' : ''}>`,
       head(a.text, PROMPT_HEAD),
       `</brief>`,
+      ...issues,
       `<allowed_models>${a.allowed.join(', ')}</allowed_models>`,
       `</request>`,
     ].join('\n')
@@ -422,9 +450,6 @@ export const askText = (a: Ask): string => {
     ]
       .join('\n')
       .replaceAll('</topics>', '<\\/topics>'),
-  )
-  const issues = (a.issues ?? []).map(i =>
-    [`<linked_issue url="${attr(i.url)}">`, head(`${i.title}\n\n${i.body}`, PROMPT_HEAD).replaceAll('</linked_issue>', '<\\/linked_issue>'), `</linked_issue>`].join('\n'),
   )
   return [
     `<request kind="prompt">`,
@@ -518,6 +543,8 @@ export const decisionOf = (a: {
   tokens: number | null
   /** Why the agent asked for the turn's model, when it did. */
   agentReason?: string
+  /** The prompt was read as a delegated brief. */
+  isBrief?: boolean
 }): { pick: Pick; decision: Decision } => {
   const { pick, turn } = a
   const kept = familyOf(turn.model) ?? pick.model
@@ -547,6 +574,7 @@ export const decisionOf = (a: {
       effortReason: pick.effortReason,
       source: turn.source,
       ...(turn.source === 'agent' ? { agentReason: a.agentReason ?? '' } : {}),
+      ...(a.isBrief ? { isBrief: true as const } : {}),
       tokens: a.tokens,
     },
   }
@@ -660,7 +688,7 @@ export const toldText = (model: string, effort: string | null): string =>
 
 /** The state as text, for `/auto-model` with no argument: what the main thread runs on and why, its latest decisions, the latest subagents. */
 export const stateText = (s: AutoModelState, excluded: readonly string[], excludedReason: string): string => {
-  const decisions = s.history.slice(-LISTED).map(d => `  ${d.wanted}${d.kept === d.wanted ? '' : `, kept ${d.kept}`} ${d.effort} (${d.size}, ${d.source}): ${d.agentReason ?? d.modelReason}`)
+  const decisions = s.history.slice(-LISTED).map(d => `  ${d.wanted}${d.kept === d.wanted ? '' : `, kept ${d.kept}`} ${d.effort} (${d.size}, ${d.source}${d.isBrief ? ', delegated brief' : ''}): ${d.agentReason ?? d.modelReason}`)
   const agents = s.agents.slice(-LISTED).map(a => `  ${a.description} (${a.subagentType}): ${a.model ? modelLabel(a.model) : '?'}${a.effort ? ` · ${a.effort}` : ''}, ${a.source}: ${a.reason}`)
   return [
     `Main thread\n${whyText(whyRows(s, excluded, excludedReason))}`,

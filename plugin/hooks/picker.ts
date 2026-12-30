@@ -45,6 +45,7 @@ import {
   issueLinks,
   messageTexts,
   modelLabel,
+  orcaBriefOf,
   parseExcluded,
   parsePick,
   parsePrefix,
@@ -299,7 +300,7 @@ async function readIssues($: $, text: string): Promise<LinkedIssue[]> {
 }
 
 // One classification with the band's spinner up, and only then.
-async function classifyPrompt($: $, ask: Extract<Ask, { kind: 'prompt' }>): Promise<Pick | null> {
+async function classifyPrompt($: $, ask: Ask): Promise<Pick | null> {
   picking += 1
   await patch($, { isPicking: true })
   try {
@@ -345,6 +346,9 @@ async function decide($: $, sessionModel: string, facts: CacheFacts, isMidTurn: 
   const epoch = turnEpoch
   const isPlanMode = await readPlanMode($, (await read($, state)).isPlanMode).catch(() => false)
   await patch($, { isPlanMode })
+  const brief = orcaBriefOf(turnText)
+  // The model the coordinator named for this worker holds as a pin does; the person's own pin wins.
+  if (brief?.model && !isAgain) await write($, x => ({ ...x, pin: x.pin ?? brief.model }))
   const s = await read($, state)
   const isInTurn = isAgain && isTurnRunning
   // Asked again during a turn: the model its requests go out with, which `lastModel` only learns at the turn's first answer.
@@ -377,11 +381,12 @@ async function decide($: $, sessionModel: string, facts: CacheFacts, isMidTurn: 
         ? { model: asked.model, source: 'agent' }
         : null
   if (!known && (turnText.trim() !== '' || !s.applied)) {
-    const topics = await readTopics($)
-    const ask = promptAsk(s, turnText, facts, current, topics, room, {
-      runningTurn: isMidTurn || isInTurn ? turnCounts : null,
-      chosen: chosen && { model: chosen.model, by: chosen.source === 'agent' ? 'agent' : 'user' },
-    })
+    const ask: Ask = brief
+      ? { kind: 'subagent', text: brief.task, description: 'task from an Orca coordinator', subagentType: 'general-purpose', isFork: false, allowed: allowedModels(excluded) }
+      : promptAsk(s, turnText, facts, current, await readTopics($), room, {
+          runningTurn: isMidTurn || isInTurn ? turnCounts : null,
+          chosen: chosen && { model: chosen.model, by: chosen.source === 'agent' ? 'agent' : 'user' },
+        })
     raw = await classifyPrompt($, ask)
   }
   if (isAgain && !raw) {
@@ -396,7 +401,7 @@ async function decide($: $, sessionModel: string, facts: CacheFacts, isMidTurn: 
     chosen ?? (raised && !isKept ? { model: raised.model, source: 'auto' } : resumed ? { model: resumed, source: 'auto' } : null)
   const m = turnModel(current, wanted, room)
   // The decision as it stands once the turn's model is known: its feasibility, and why another model than the one wanted runs.
-  const made = raised ? decisionOf({ at: facts.now, pick: raised, turn: m, refusal: switchRefusal(facts, turn), tokens: facts.ctxTokens, agentReason: asked?.reason }) : null
+  const made = raised ? decisionOf({ at: facts.now, pick: raised, turn: m, refusal: switchRefusal(facts, turn), tokens: facts.ctxTokens, agentReason: asked?.reason, isBrief: brief !== null }) : null
   const pick = made?.pick ?? null
   // A turn started or picked while the classifier read the prompt again: its own decision stands.
   if (isAgain && epoch !== turnEpoch) return
@@ -602,6 +607,11 @@ export async function promptSubmit($: $, e: any, next: any) {
     return withPrefix($, e, next)
   }
   if (asking !== null) return join(e.text)
+  // Never held: nobody watches a worker's terminal to answer the question.
+  if (orcaBriefOf(e.text)) {
+    early = null
+    return goOn(e, next)
+  }
   const facts = await readCacheFacts($)
   if (shouldHold(facts)) {
     early = null
