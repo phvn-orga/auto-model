@@ -191,15 +191,17 @@ let asked: AskedModel | null = null
 // Whether a person is at the prompt: in a session a program runs, nobody
 // answers about a message the person did not type, so none is held.
 let isAttended = false
-// What is held while its question is open: what the person typed, and the
-// messages they did not. One sent meanwhile joins it.
-type Batch = { typed: { text: string; origin: string | undefined } | null; messages: HeldMessage[] }
-let asking: Batch | null = null
-// The messages that go once the compaction the person chose ran: one that comes before it joins them.
-let compacting: HeldMessage[] | null = null
-// How often, and how many times, a compaction refused for a turn in flight is asked again.
-const COMPACT_RETRY_MS = 250
-const COMPACT_TRIES = 20
+type Typed = { text: string; origin: string | undefined }
+type Batch = { typed: Typed | null; messages: HeldMessage[] }
+// The held prompt while its question is open: one typed meanwhile joins it.
+// The held messages while theirs is: one sent meanwhile joins them.
+let asking: Typed | null = null
+let askingMessages: HeldMessage[] | null = null
+// What goes once the compaction or the new conversation the person chose is there: what comes before it joins.
+let pending: Batch | null = null
+// How often, and how many times, a session call refused for a turn in flight is made again.
+const RETRY_MS = 250
+const TRIES = 20
 // When a message was last ignored: those that waited behind it are too (QUEUE_GAP_MS).
 let ignoredAt: number | null = null
 // What was held once the person answered, until its hook returns: a failure
@@ -512,52 +514,51 @@ async function backToBox($: $, text: string, origin: string | undefined, why: st
 }
 
 // What was held does not go: the person's own text goes back to them, and
-// the reason names each message they did not type, which is not kept elsewhere.
+// the reason holds each message they did not type, which is kept nowhere else.
 async function giveBack($: $, { typed, messages }: Batch, why: string) {
   const back = typed ? (await backToBox($, typed.text, typed.origin, why)).drop : why
   return { drop: [back, ...messages.map(notSent)].join(' ') }
 }
 
-const notSent = (m: HeldMessage) => `Not sent, from ${m.from}: ${excerptOf(m.text)}`
+const notSent = (m: HeldMessage) => `Not sent, from ${m.from}: ${m.text}`
 
-// A prompt held: the person is asked what to do with it, and the hook waits
-// for the answer. Then it goes on, on the model they chose; or back to the
-// box, or nowhere when they did not type it; or, after a compaction or in a
-// new conversation, it is sent again once those ran. A prompt sent while the
-// question is open joins it.
-async function hold($: $, e: any, next: any, held: Held) {
-  if (asking !== null) return held.message ? joinMessage(asking.messages, held.message) : join(asking, e)
-  const batch: Batch = held.message ? { typed: null, messages: [held.message] } : { typed: { text: e.text, origin: e.origin?.kind }, messages: [] }
-  asking = batch
-  const q = holdAsk(held)
-  let answer: string | null = null
+// The person's answer to a held prompt's question; null when they dismissed it.
+async function ask($: $, { question, header, choices }: ReturnType<typeof holdAsk>): Promise<string | null> {
   try {
-    answer = await $.ui.ask(q.question, { header: q.header, options: q.choices.map(([, label]) => label) })
+    return await $.ui.ask(question, { header, options: choices.map(([, label]) => label) })
   } catch {
-    // Dismissed: as Cancel, or Ignore.
-  } finally {
-    asking = null
+    return null
   }
-  answered = batch
-  const choice = holdChoiceOf(answer, q.choices)
-  const r = await (held.message ? afterMessageAnswer($, e, next, choice, batch) : afterAnswer($, e, next, held, choice, batch))
+}
+
+// A typed prompt held: the person is asked what to do with it, and the hook
+// waits for the answer. Then it goes on, on the model they chose; or back to
+// the box; or, after a compaction or in a new conversation, it is sent again
+// once those ran. A prompt typed while the question is open joins it.
+async function hold($: $, e: any, next: any, held: Held) {
+  if (asking !== null) return join(asking, e.text)
+  const waiting: Typed = { text: e.text, origin: e.origin?.kind }
+  asking = waiting
+  const q = holdAsk(held)
+  const answer = await ask($, q)
+  asking = null
+  answered = { typed: waiting, messages: [] }
+  const r = await afterAnswer($, e, next, held, holdChoiceOf(answer, q.choices), waiting)
   answered = null
   return r
 }
 
-// What the person chose for a prompt they typed, `batch` as it stands with what joined it.
-async function afterAnswer($: $, e: any, next: any, held: Held, choice: HoldChoice, batch: Batch) {
-  const text = batch.typed!.text
+// What the person chose for a held prompt, `typed` as it stands with what joined it.
+async function afterAnswer($: $, e: any, next: any, held: Held, choice: HoldChoice, typed: Typed) {
+  const { text } = typed
   // Back in the box, the prompt may be edited; joined, it is another prompt;
   // sent again after a compaction or in a new conversation, it is classified
   // at its turn with what that changed: each is classified again.
   if (text !== e.text || !['switch', 'keep', 'send'].includes(choice)) early = null
-  if (choice === 'cancel') return giveBack($, batch, 'auto-model:')
-  if (choice === 'compact') return compactFirst($, batch, held.shift?.want)
-  // The messages that joined belong to the conversation the person leaves.
-  if (choice === 'new') {
-    sendLater($, 'new', { ...batch, messages: [] })
-    return { drop: ['auto-model: a new conversation starts, then the prompt goes.', ...batch.messages.map(notSent)].join(' ') }
+  if (choice === 'cancel') return backToBox($, text, typed.origin, 'auto-model:')
+  if (choice === 'compact' || choice === 'new') {
+    sendLater($, choice, { typed, messages: [] }, choice === 'compact' ? held.shift?.want : undefined)
+    return { drop: choice === 'new' ? 'auto-model: a new conversation starts, then the prompt goes.' : 'auto-model: the conversation is compacted, then the prompt goes.' }
   }
   if (held.shift && choice === 'switch') await patch($, { once: held.shift.want })
   if (held.shift && choice === 'keep') await patch($, { declined: held.shift.want })
@@ -567,50 +568,60 @@ async function afterAnswer($: $, e: any, next: any, held: Held, choice: HoldChoi
     // Not sent: the model chosen for it must not reach another prompt.
     if (choice === 'switch') await patch($, { once: null })
   }
-  sendJoined($, { typed: null, messages: batch.messages })
   return r
 }
 
-// What the person chose for a message they did not type: it goes as it came,
-// under its own sender, and what joined it follows.
+// A message the person did not type, held: it goes as it came, under its own
+// sender, or after a compaction, or nowhere. Words they type in place of a
+// choice are for the agent: the message goes, and they follow as theirs.
+async function holdMessage($: $, e: any, next: any, message: HeldMessage, tokens: number) {
+  const messages = [message]
+  if (!message.isSentOnce) askingMessages = messages
+  const q = holdAsk({ tokens, message })
+  const answer = await ask($, q)
+  if (askingMessages === messages) askingMessages = null
+  const choice = q.choices.find(([, label]) => label === answer)?.[0]
+  const words = choice === undefined && answer?.trim() ? answer : null
+  answered = { typed: words === null ? null : { text: words, origin: 'composer' }, messages }
+  const r = await afterMessageAnswer($, e, next, words === null ? (choice ?? 'ignore') : 'send', answered)
+  answered = null
+  return r
+}
+
 async function afterMessageAnswer($: $, e: any, next: any, choice: HoldChoice, batch: Batch) {
-  if (choice === 'compact') return compactFirst($, batch)
-  if (choice !== 'send') {
+  if (choice === 'compact') {
+    sendLater($, 'compact', batch)
+    return { drop: 'auto-model: the conversation is compacted, then the message goes.' }
+  }
+  if (choice === 'ignore') {
     ignoredAt = await $.clock.now()
     return giveBack($, batch, 'auto-model: ignored.')
   }
   const r = await goOn(e, next)
-  sendJoined($, { typed: batch.typed, messages: batch.messages.slice(1) })
+  const rest = { typed: batch.typed, messages: batch.messages.slice(1) }
+  // The engine refuses a prompt sent under this hook.
+  if (rest.typed || rest.messages.length > 0) $.clock.after(0, () => void sendBatch($, rest).catch(() => undefined))
   return r
 }
 
 // The engine refuses a compaction or a swap from a prompt.submit hook, whose
-// prompt it would run under, and a prompt sent under one: what is held leaves
-// its hook, and is sent again once the session call ran, outside any hook.
+// prompt it would run under: what is held leaves its hook, and is sent again
+// once the session call ran, outside any hook.
 function sendLater($: $, choice: 'compact' | 'new', batch: Batch, want?: ModelName) {
+  pending = batch
   $.clock.after(0, () => void sendAfter($, choice, batch, want).catch(() => undefined))
-}
-
-function compactFirst($: $, batch: Batch, want?: ModelName) {
-  compacting = batch.messages
-  sendLater($, 'compact', batch, want)
-  return { drop: `auto-model: the conversation is compacted, then the ${batch.typed ? 'prompt' : 'message'} goes.` }
-}
-
-// The engine refuses a compaction while it settles the message that waited
-// behind the question, which joins the held one and is done at once.
-async function compactBetweenTurns($: $): Promise<{ skip?: string }> {
-  for (let tries = 1; ; tries++) {
-    const r = await $.session.compact().catch(err => ({ skip: messageOf(err) }))
-    if (r.skip === undefined || tries === COMPACT_TRIES || !/in flight/.test(r.skip)) return r
-    await $.clock.sleep(COMPACT_RETRY_MS)
-  }
 }
 
 const messageOf = (err: unknown) => (err instanceof Error ? err.message : String(err))
 
-function sendJoined($: $, batch: Batch) {
-  if (batch.typed || batch.messages.length > 0) $.clock.after(0, () => void sendBatch($, batch).catch(() => undefined))
+// The engine refuses a compaction or a swap while it settles the message that
+// waited behind the question, which joins the held one and is done at once.
+async function betweenTurns($: $, call: () => Promise<{ skip?: string }>): Promise<{ skip?: string }> {
+  for (let tries = 1; ; tries++) {
+    const r = await call().catch(err => ({ skip: messageOf(err) }))
+    if (r.skip === undefined || tries === TRIES || !/in flight/.test(r.skip)) return r
+    await $.clock.sleep(RETRY_MS)
+  }
 }
 
 // What was held, after the compaction or in the new conversation the person
@@ -620,46 +631,41 @@ function sendJoined($: $, batch: Batch) {
 // the model they answered to compact for.
 async function sendAfter($: $, choice: 'compact' | 'new', batch: Batch, want?: ModelName) {
   try {
-    const r = choice === 'new' ? await $.session.load({ messages: [] }) : await compactBetweenTurns($)
+    const r = await betweenTurns($, () => (choice === 'new' ? $.session.load({ messages: [] }) : $.session.compact()))
     if (r.skip !== undefined) throw new Error(r.skip)
     // This mod's own hook on that event is not raised by its own call.
     await (choice === 'new' ? enterConversation($) : markCompacted($))
   } catch (err) {
     const why = messageOf(err)
-    if (batch.typed) $.ui.toast(`auto-model: ${why}; the prompt was not sent`)
-    if (batch.typed && batch.typed.origin !== 'bridge') await $.prompt.fill({ text: batch.typed.text }).catch(() => undefined)
+    if (batch.typed) await typedNotSent($, batch.typed, why)
     for (const m of batch.messages) $.ui.log(`${why}. ${notSent(m)}`)
     return
   } finally {
-    compacting = null
+    pending = null
   }
-  await sendBatch($, batch, { want, isCompacted: choice === 'compact' })
+  if (choice === 'compact') return sendBatch($, batch, { want, isCompacted: true })
+  // A message that came meanwhile belongs to the conversation the person left.
+  for (const m of batch.messages) $.ui.log(notSent(m))
+  await sendBatch($, { ...batch, messages: [] })
 }
 
-// What was held and did not go from its own hook: the person's prompt first,
-// then the messages they did not type. A command runs again, a mod's words of
-// theirs go again as they were, and the others go in one prompt of this mod's.
+// What was held and did not go from its own hook: the person's prompt, then
+// the messages they did not type, in one prompt of this mod's.
 async function sendBatch($: $, { typed, messages }: Batch, more: { want?: ModelName; isCompacted?: boolean } = {}) {
   if (typed) await sendTyped($, typed, more)
-  const isOwn = (m: HeldMessage) => m.asUser === true || m.command !== undefined
-  const framed = messages.filter(m => !isOwn(m))
-  for (const m of messages.filter(isOwn)) await sendMessage($, m)
-  if (framed.length > 0) await sendMessage($, { from: framed.map(m => m.from).join(', '), text: heldText(framed) })
+  if (messages.length === 0) return
+  const why = await submit($, { text: heldText(messages), isPersons: false })
+  if (why !== null) for (const m of messages) $.ui.log(`${why}. ${notSent(m)}`)
 }
 
-async function sendMessage($: $, m: HeldMessage) {
-  // This mod's own hook does not hear its prompt: what that hook would note is noted here.
-  isPlainNext = !m.command
-  const entry: Coming = { text: m.text, isPersons: m.asUser === true }
-  try {
-    if (m.command) return void (await $.command.run({ command: m.command.name, args: m.command.args }))
-    arrive(entry)
-    const r = await $.prompt.submit({ text: m.text, ...(m.asUser ? { asUser: true as const } : {}) })
-    if (r.drop !== undefined) throw new Error(r.drop)
-  } catch (err) {
-    leave(entry)
-    $.ui.log(`${messageOf(err)}. ${notSent(m)}`)
-  }
+// A prompt of this mod's; why it did not go, or null. Its own hook does not
+// hear it: what that hook would note is noted here.
+async function submit($: $, entry: Coming, more: { asUser?: true; consent?: string } = {}): Promise<string | null> {
+  arrive(entry)
+  isPlainNext = true
+  const why = await $.prompt.submit({ text: entry.text, ...more }).then(r => r.drop ?? null, messageOf)
+  if (why !== null) leave(entry)
+  return why
 }
 
 // The held prompt the person typed, in their words (`asUser`). The engine
@@ -669,20 +675,18 @@ async function sendMessage($: $, m: HeldMessage) {
 // a longer compaction; an answer from a phone) it goes as this mod's prompt,
 // in a turn of its own. The model goes with the prompt, not with the next
 // turn: a prompt queued during the compaction starts its own first.
-async function sendTyped($: $, held: NonNullable<Batch['typed']>, { want, isCompacted }: { want?: ModelName; isCompacted?: boolean }) {
-  // This mod's own hook does not hear its prompt either: what that hook would note is noted here.
+async function sendTyped($: $, held: Typed, { want, isCompacted }: { want?: ModelName; isCompacted?: boolean }) {
   const { model, text } = parsePrefix(held.text)
   const isPrefixed = model !== null && text.trim() !== ''
   const once = isPrefixed ? model : want
-  const entry: Coming = { text: isPrefixed ? text : held.text, isPersons: true, ...(once ? { once } : {}) }
-  arrive(entry)
-  isPlainNext = true
   const consent = isCompacted ? { consent: 'Chose to compact before the held prompt' } : {}
-  const r = await $.prompt.submit({ text: entry.text, asUser: true, ...consent })
-  if (r.drop === undefined) return
-  leave(entry)
-  $.ui.toast(`auto-model: the prompt was not sent (${r.drop})`)
-  if (held.origin !== 'bridge') await $.prompt.fill({ text: held.text }).catch(() => undefined)
+  const why = await submit($, { text: isPrefixed ? text : held.text, isPersons: true, ...(once ? { once } : {}) }, { asUser: true, ...consent })
+  if (why !== null) await typedNotSent($, held, why)
+}
+
+async function typedNotSent($: $, { text, origin }: Typed, why: string) {
+  $.ui.toast(`auto-model: the prompt was not sent (${why})`)
+  if (origin !== 'bridge') await $.prompt.fill({ text }).catch(() => undefined)
 }
 
 /**
@@ -699,31 +703,38 @@ export async function promptFailed($: $, e: any, next: any) {
   return giveBack($, held, 'auto-model failed after your answer.')
 }
 
-function join(batch: Batch, e: { text: string; origin?: { kind: string } }) {
-  batch.typed = batch.typed ? { ...batch.typed, text: `${batch.typed.text}\n\n${e.text}` } : { text: e.text, origin: e.origin?.kind }
+function join(typed: Typed, text: string) {
+  typed.text = `${typed.text}\n\n${text}`
   // The joined prompt is classified again at its turn.
   early = null
   return { drop: 'auto-model: joined to the prompt waiting on its question.' }
 }
 
-function joinMessage(waiting: HeldMessage[], message: HeldMessage) {
-  waiting.push(message)
-  return { drop: `auto-model: the message from ${message.from} waits with the one held before it.` }
+// A prompt typed before the compaction or the new conversation is there goes with what waits for it.
+function joinPending(batch: Batch, e: { text: string; origin?: { kind: string } }) {
+  if (batch.typed) return join(batch.typed, e.text)
+  batch.typed = { text: e.text, origin: e.origin?.kind }
+  early = null
+  return { drop: 'auto-model: the prompt goes once the conversation is compacted.' }
 }
 
 // A message the person did not type: held when it would wake the session on a
-// cold cache. One that waited behind an ignored one is ignored with it, unless
-// a mod passes on the person's own words.
+// cold cache. One that waited behind an ignored one is ignored with it.
 async function messageSubmit($: $, e: any, next: any, message: HeldMessage) {
   const facts = await readCacheFacts($)
   if (!shouldHold(facts)) return goOn(e, next)
-  const waiting = asking?.messages ?? compacting
-  if (waiting) return joinMessage(waiting, message)
-  if (!message.asUser && ignoredAt !== null && facts.now - ignoredAt < QUEUE_GAP_MS) {
+  // It cannot be sent again: said not sent, its sender knows it.
+  if (pending && message.isSentOnce) return giveBack($, { typed: null, messages: [message] }, 'auto-model: the conversation is about to change.')
+  const waiting = pending?.messages ?? askingMessages
+  if (waiting && !message.isSentOnce) {
+    waiting.push(message)
+    return { drop: `auto-model: the message from ${message.from} waits with the one held before it.` }
+  }
+  if (!message.isSentOnce && ignoredAt !== null && facts.now - ignoredAt < QUEUE_GAP_MS) {
     ignoredAt = facts.now
     return giveBack($, { typed: null, messages: [message] }, 'auto-model: ignored with the one before it.')
   }
-  return hold($, e, next, { tokens: facts.ctxTokens ?? 0, message })
+  return holdMessage($, e, next, message, facts.ctxTokens ?? 0)
 }
 
 /** `prompt.submit`. */
@@ -735,7 +746,8 @@ export async function promptSubmit($: $, e: any, next: any) {
     if (r.drop === undefined) midTurnText = midTurnText === null ? r.text : `${midTurnText}\n\n${r.text}`
     return r
   }
-  const message = isAttended ? heldMessageOf(e) : null
+  // Nobody watches a worker's terminal either.
+  const message = isAttended && !(await read($, state)).isWorker ? heldMessageOf(e) : null
   if (message) return messageSubmit($, e, next, message)
   if (!isPersonPrompt(e)) return goOn(e, next, isResumePrompt(e) ? { asked: await readAsked($) } : {})
   if (!isTypedPrompt(e)) {
@@ -746,9 +758,11 @@ export async function promptSubmit($: $, e: any, next: any) {
   // Never held, nor joined to a held prompt: nobody watches a worker's terminal to answer the question.
   if (orcaBriefOf(e.text)) {
     early = null
+    await patch($, { isWorker: true })
     return goOn(e, next)
   }
-  if (asking !== null) return join(asking, e)
+  if (pending !== null) return joinPending(pending, e)
+  if (asking !== null) return join(asking, e.text)
   const facts = await readCacheFacts($)
   if (shouldHold(facts)) {
     early = null

@@ -206,7 +206,7 @@ export const turnModel = (
 }
 
 type Submitted = {
-  command?: { name: string; args: string }
+  command?: unknown
   isMeta?: true
   attachments?: readonly unknown[]
   turnId?: string
@@ -263,10 +263,12 @@ export type HeldMessage = {
   /** Who sends it, in words. */
   from: string
   text: string
-  /** A mod passed it on as the person's words: sent again, it stays theirs. */
-  asUser?: true
-  /** The skill or command it runs: sent again, it runs. */
-  command?: { name: string; args: string }
+  /**
+   * It goes now or not at all, and is asked about by itself: the person's own
+   * words, whose mod counts them as refused once held back, or a command,
+   * which may have run already.
+   */
+  isSentOnce?: true
 }
 
 const SENDERS: Record<string, string> = {
@@ -305,8 +307,7 @@ export const heldMessageOf = (e: Submitted & { text: string }): HeldMessage | nu
     : {
         from: senderOf(e.origin, e.text),
         text: e.text,
-        ...(e.origin?.asUser ? { asUser: true as const } : {}),
-        ...(e.command ? { command: { name: e.command.name, args: e.command.args } } : {}),
+        ...(e.origin?.asUser || e.command ? { isSentOnce: true as const } : {}),
       }
 
 /** How much of a held message the person reads. */
@@ -779,7 +780,7 @@ export const stateText = (s: AutoModelState, excluded: readonly string[], exclud
   ].join('\n\n')
 }
 
-/** What the person may answer about a held prompt; a dismissed question puts the prompt back in the box, and ignores a message they did not type. */
+/** What the person may answer about a held prompt; a dismissed question puts the prompt back in the box, or ignores a message they did not type. */
 export type HoldChoice = 'cancel' | 'new' | 'compact' | 'send' | 'switch' | 'keep' | 'ignore'
 
 /** A prompt held: the context it would re-read; with `shift`, the model the work calls for beside the one that runs on a warm cache; with `message`, one the person did not type. */
@@ -800,7 +801,7 @@ export const holdAsk = (held: Held): { question: string; header: string; choices
       header: 'Cold cache',
       choices: [
         ['send', 'Send'],
-        ['compact', 'Compact, then send'],
+        ...(held.message.isSentOnce ? [] : ([['compact', 'Compact, then send']] as [HoldChoice, string][])),
         ['ignore', 'Ignore'],
       ],
     }
@@ -833,9 +834,9 @@ export const holdAsk = (held: Held): { question: string; header: string; choices
   }
 }
 
-/** The choice an answer names; anything else (text typed under Other) puts the prompt back, or ignores the message where that is a choice. */
+/** The choice an answer names; anything else (text typed under Other) puts the prompt back. */
 export const holdChoiceOf = (answer: string | null, choices: readonly [HoldChoice, string][]): HoldChoice =>
-  choices.find(([, label]) => label === answer)?.[0] ?? choices.find(([choice]) => choice === 'ignore')?.[0] ?? 'cancel'
+  choices.find(([, label]) => label === answer)?.[0] ?? 'cancel'
 
 /** How many subagents the state keeps, the latest. */
 export const AGENTS_KEEP = 30

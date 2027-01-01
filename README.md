@@ -84,10 +84,11 @@ A message you did not type is held too when it would wake the session on a cold 
 | Send | The message goes as it came. |
 | Compact, then send | Compacts the conversation, then sends the message again. |
 | Ignore | The message is dropped. A dismissed question does the same. Its text stays in the transcript. |
+| Words of your own | The message goes, then your words as a prompt. |
 
-One answer covers the messages that waited behind the first: sent, they find the cache warm; compacted, they all go in one prompt that names each sender; ignored, they are ignored too. A mod passing on your own words (a reply to a topic, the answer to an approval) is always asked about.
+One answer covers the messages that waited behind the first: sent, they find the cache warm; compacted, they all go in one prompt that names each sender; ignored, they are ignored too. Your own words passed on by a mod (a reply to a topic, the answer to an approval) and a scheduled command are each asked about alone, without the choice to compact: sent again, the first would read as refused to its mod, and the second could run twice.
 
-Never held: a message delivered into a running turn, the work `context-guard` resumes after a compaction, the brief of an Orca worker, a message with an image, and anything in a session a program runs (`claude -p`, the SDK).
+Never held: a message delivered into a running turn, the work `context-guard` resumes after a compaction, anything in the session of an Orca worker, whose terminal nobody watches, a message with an image, and anything in a session a program runs (`claude -p`, the SDK).
 
 ## Usage
 

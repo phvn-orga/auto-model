@@ -82,9 +82,8 @@ const engine = (on: any, opts: Options) => {
     compactions: 0,
     loads: [] as any[],
     commands: [] as (readonly string[])[],
-    /** The prompts the mod sent, as the engine takes them, and the slash commands it ran. */
+    /** The prompts the mod sent, as the engine takes them. */
     sent: [] as any[],
-    ran: [] as string[],
     logs: [] as string[],
     isPickingDuringAsk: [] as boolean[],
     /** What the main thread was told, by the request it was told at. */
@@ -170,7 +169,6 @@ const engine = (on: any, opts: Options) => {
     if (e.origin?.name === 'auto-model') seen.sent.push({ text: e.text, ...(e.origin.asUser ? { asUser: true } : {}) })
     return { text: e.text }
   })
-  on('command.run', { command: 'watch-prs' }, (_: any, e: any) => (seen.ran.push(`/${e.command} ${e.args}`), { text: '' }))
   on('ui.log', (_: any, e: any) => (seen.logs.push(e.text), { value: undefined }))
   on('prompt.fill', (_: any, e: any) => (seen.filled.push(e.text), { isFilled: true }))
   on('session.compact', () => {
@@ -721,12 +719,52 @@ test('the messages that waited behind an ignored one are ignored with it, asked 
   expect(seen.questions).toHaveLength(2)
 })
 
-test("the person's own words a mod passes on are asked about even right behind an ignored message", async ($, on) => {
-  const { seen } = engine(on, { cache: COLD_BIG, answer: 'Ignore' })
+const APPROVAL = { text: 'request 3 is approved', origin: { kind: 'plugin', name: 'approvals', asUser: true }, wait: false }
+const COMMAND = { text: '/watch-prs all', command: { name: 'watch-prs', args: 'all' }, origin: { kind: 'scheduled-trigger' }, wait: false }
+
+// Held back to be sent again, the first would read as refused to its mod, and the second could run twice.
+for (const [name, message] of [["the person's words a mod passes on", APPROVAL], ['a command', COMMAND]] as const) {
+  test(`${name}: sent or ignored, never sent again, and asked about even behind an ignored message`, async ($, on) => {
+    const { seen } = engine(on, { cache: COLD_BIG, answer: 'Ignore' })
+    await open($)
+    await $.prompt.submit(CI as any)
+    await $.prompt.submit(message as any)
+    expect(seen.questions.map(q => q.options)).toEqual([['Send', 'Compact, then send', 'Ignore'], ['Send', 'Ignore']])
+  })
+}
+
+test('words typed in place of a choice send the message, and follow it as the person\'s', async ($, on) => {
+  const { seen, clock } = engine(on, { cache: COLD_BIG, answer: 'fix only the lint error' })
+  await open($)
+  expect((await $.prompt.submit(CI as any)).text).toBe(CI.text)
+  await clock.settle()
+  expect(seen.sent).toEqual([{ text: 'fix only the lint error', asUser: true }])
+})
+
+test('a dropped message keeps its whole text in the reason', async ($, on) => {
+  engine(on, { cache: COLD_BIG, answer: 'Ignore' })
+  await open($)
+  const text = `${'x'.repeat(3_000)} the end`
+  expect((await $.prompt.submit({ ...PEER, text } as any)).drop).toContain(text)
+})
+
+test("a worker's session is never asked about a message: nobody watches its terminal", async ($, on) => {
+  const { seen } = engine(on, { cache: COLD_BIG, auto: { isWorker: true } })
   await open($)
   await $.prompt.submit(CI as any)
-  await $.prompt.submit({ text: 'request 3 is approved', origin: { kind: 'plugin', name: 'approvals', asUser: true }, wait: false } as any)
-  expect(seen.questions).toHaveLength(2)
+  expect(seen.questions).toHaveLength(0)
+  expect(seen.submitted).toEqual([CI.text])
+})
+
+test('a prompt typed before the compaction starts goes with the message, without a question of its own', async ($, on) => {
+  const { seen, clock } = engine(on, { cache: COLD_BIG, answer: 'Compact, then send' })
+  await open($)
+  await $.prompt.submit(CI as any)
+  await $.prompt.submit({ text: 'start the notes', ...COMPOSER } as any)
+  await clock.settle()
+  expect(seen.questions).toHaveLength(1)
+  expect(seen.sent[0]).toEqual({ text: 'start the notes', asUser: true })
+  expect(seen.sent[1].text).toContain(CI.text)
 })
 
 test('Compact, then send: the messages that came meanwhile join, and go in one prompt naming who sent each', async ($, on) => {
@@ -741,16 +779,6 @@ test('Compact, then send: the messages that came meanwhile join, and go in one p
   expect(seen.sent[0].asUser).toBeUndefined()
   expect(seen.sent[0].text).toContain(`From the ci-watch mod:\n\n${CI.text}`)
   expect(seen.sent[0].text).toContain(`From another session:\n\n${PEER.text}`)
-})
-
-test("after the compaction, a scheduled command runs again, and the person's words a mod passes on stay theirs", async ($, on) => {
-  const { seen, clock } = engine(on, { cache: COLD_BIG, answer: 'Compact, then send' })
-  await open($)
-  await $.prompt.submit({ text: '/watch-prs all', command: { name: 'watch-prs', args: 'all' }, origin: { kind: 'scheduled-trigger' }, wait: false } as any)
-  await $.prompt.submit({ text: 'request 3 is approved', origin: { kind: 'plugin', name: 'approvals', asUser: true }, wait: false } as any)
-  await clock.settle()
-  expect(seen.ran).toEqual(['/watch-prs all'])
-  expect(seen.sent).toEqual([{ text: 'request 3 is approved', asUser: true }])
 })
 
 test('a compaction refused while the next message is settled is asked again', async ($, on) => {
@@ -777,39 +805,21 @@ test('a compaction refused says which message was not sent', async ($, on) => {
   expect(seen.filled).toEqual([])
 })
 
-// What the person typed waits on its question; `answer` gives theirs.
-const waitingPrompt = async ($: any, on: any) => {
-  let answer: (label: string) => void = () => undefined
-  let e: any
-  const asked = new Promise<void>(opened => {
-    e = engine(on, { cache: COLD_BIG, answer: () => new Promise<string>(resolve => ((answer = resolve), opened())) })
-  })
+test("a message that comes while the person's prompt waits is asked about by itself: neither answer decides for the other", async ($, on) => {
+  const answers: ((label: string) => void)[] = []
+  const opened: (() => void)[] = []
+  const isOpen = [0, 1].map(i => new Promise<void>(resolve => (opened[i] = resolve)))
+  const { seen } = engine(on, { cache: COLD_BIG, answer: () => new Promise<string>(resolve => opened[answers.push(resolve) - 1]!()) })
   await open($)
-  const first = $.prompt.submit({ text: 'design it', ...COMPOSER } as any)
-  await asked
-  return { ...e, first, answer: (label: string) => answer(label) }
-}
-
-test("a message that comes while the person's prompt waits follows it, never as their words", async ($, on) => {
-  const { seen, clock, first, answer } = await waitingPrompt($, on)
-  await $.prompt.submit(CI as any)
-  answer('Send anyway')
-  expect((await first).text).toBe('design it')
-  await clock.settle()
-  expect(seen.questions).toHaveLength(1)
-  expect(seen.sent).toHaveLength(1)
-  expect(seen.sent[0].asUser).toBeUndefined()
-  expect(seen.sent[0].text).toContain(CI.text)
-})
-
-test("the person's prompt cancelled goes back to the box alone, the reason naming the message that joined it", async ($, on) => {
-  const { seen, clock, first, answer } = await waitingPrompt($, on)
-  await $.prompt.submit(CI as any)
-  answer('Cancel')
-  expect((await first).drop).toContain(CI.text)
-  await clock.settle()
+  const typed = $.prompt.submit({ text: 'design it', ...COMPOSER } as any)
+  await isOpen[0]
+  const message = $.prompt.submit(CI as any)
+  await isOpen[1]
+  answers[0]!('Cancel')
+  answers[1]!('Send')
+  expect((await message).text).toBe(CI.text)
+  expect((await typed).drop).toContain('back in the box')
   expect(seen.filled).toEqual(['design it'])
-  expect(seen.submitted).toEqual([])
 })
 
 const OPUS_PICK = { model: 'opus', effort: 'high', reason: 'design' }

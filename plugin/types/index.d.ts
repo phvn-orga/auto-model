@@ -110,6 +110,8 @@ export type AutoModelState = {
   /** The model family the main thread was last told it runs on; null when it was not told, or a compaction took that away. */
   told: AutoModelFamily | null
   isPlanMode: boolean
+  /** The session received an Orca worker's brief: nobody watches its terminal. */
+  isWorker?: true
   /** The end of the main thread's last answer, for the classifier. */
   lastAnswer: string
   /** What the main thread's last turn did. */
