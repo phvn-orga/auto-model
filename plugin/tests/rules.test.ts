@@ -9,7 +9,9 @@ import {
   askedModelFrom,
   cacheFacts,
   decisionOf,
+  excerptOf,
   excludedRefusal,
+  heldMessageOf,
   heldNow,
   holdAsk,
   holdChoiceOf,
@@ -131,6 +133,26 @@ test('a prompt is held only for a cold cache over a context worth asking about',
   expect(shouldHold(facts({ isCold: true }))).toBe(true)
   expect(shouldHold(facts({ isCold: true, ctxTokens: 10_000 }))).toBe(false)
   expect(shouldHold(facts({ isCold: true, ctxTokens: null }))).toBe(false)
+})
+
+test('a message the person did not type names its sender, and reads without the engine tags', () => {
+  const said = (kind: string, text: string, more = {}) => heldMessageOf({ text, origin: { kind, ...more } })?.from
+  expect(said('plugin', 'x', { name: 'ci-watch' })).toBe('the ci-watch mod')
+  expect(said('channel', 'x', { server: 'slack' })).toBe('the slack channel')
+  expect(said('peer', 'x')).toBe('another session')
+  expect(said('a kind to come', 'x')).toBe('an unknown sender')
+  const peer = '<cross-session-message from="uds:/run/1.sock" from-name="Docs" from-mode="auto">\nThe page is up.\n</cross-session-message>'
+  expect(said('peer', peer)).toBe('the session "Docs"')
+  expect(excerptOf(peer)).toBe('The page is up.')
+  expect(excerptOf('<task-notification>\n<status>completed</status>\n<summary>Build done</summary>\n</task-notification>')).toBe('Build done')
+  expect(excerptOf('a <summary>quoted</summary> tag')).toBe('a <summary>quoted</summary> tag')
+  expect(excerptOf('x'.repeat(2_000)).length).toBeLessThan(600)
+})
+
+test('what the person types, a message with an image and one in a running turn are not for the guard of messages', () => {
+  for (const kind of ['composer', 'bridge', 'sdk']) expect(heldMessageOf({ text: 'x', origin: { kind } })).toBeNull()
+  expect(heldMessageOf({ text: 'x', origin: { kind: 'peer' }, turnId: 't1' })).toBeNull()
+  expect(heldMessageOf({ text: 'x', origin: { kind: 'channel', server: 'slack' }, attachments: [{}] })).toBeNull()
 })
 
 test('a held prompt asks four choices at most; a shift has no Cancel, anything but a choice puts the prompt back', () => {

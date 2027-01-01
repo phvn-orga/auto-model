@@ -51,8 +51,8 @@ type Options = {
   stepsBeforeSpawnAnswers?: any
   /** The tool uses each main-thread request answers with. */
   toolUses?: { id: string; name: string; input: unknown }[]
-  /** Why the engine refuses a compaction; absent, it compacts. */
-  compactSkip?: string
+  /** Why the engine refuses a compaction, or each of the first ones; absent, it compacts. */
+  compactSkip?: string | string[]
   /** What `gh issue view` gives: the issue, a failed exit, or `missing` when it cannot start. */
   gh?: { title: string; body: string } | 'failed' | 'missing'
 }
@@ -82,6 +82,10 @@ const engine = (on: any, opts: Options) => {
     compactions: 0,
     loads: [] as any[],
     commands: [] as (readonly string[])[],
+    /** The prompts the mod sent, as the engine takes them, and the slash commands it ran. */
+    sent: [] as any[],
+    ran: [] as string[],
+    logs: [] as string[],
     isPickingDuringAsk: [] as boolean[],
     /** What the main thread was told, by the request it was told at. */
     told: [] as { step: number; text: string }[],
@@ -160,11 +164,19 @@ const engine = (on: any, opts: Options) => {
     seen.steps.push(e)
     return { turnId: e.turnId, index: e.index, answer: '', toolUses: opts.toolUses ?? [], stopReason: 'end_turn', usage: null }
   })
-  on('prompt.submit', (_: any, e: any) => (opts.dropPrompts ? { drop: 'refused' } : (seen.submitted.push(e.text), { text: e.text })))
+  on('prompt.submit', (_: any, e: any) => {
+    if (opts.dropPrompts) return { drop: 'refused' }
+    seen.submitted.push(e.text)
+    if (e.origin?.name === 'auto-model') seen.sent.push({ text: e.text, ...(e.origin.asUser ? { asUser: true } : {}) })
+    return { text: e.text }
+  })
+  on('command.run', { command: 'watch-prs' }, (_: any, e: any) => (seen.ran.push(`/${e.command} ${e.args}`), { text: '' }))
+  on('ui.log', (_: any, e: any) => (seen.logs.push(e.text), { value: undefined }))
   on('prompt.fill', (_: any, e: any) => (seen.filled.push(e.text), { isFilled: true }))
   on('session.compact', () => {
     seen.compactions += 1
-    if (opts.compactSkip) return { skip: opts.compactSkip }
+    const skip = typeof opts.compactSkip === 'string' ? opts.compactSkip : opts.compactSkip?.[seen.compactions - 1]
+    if (skip) return { skip }
     cache = COMPACTED
     return { messages: SUMMARY }
   })
@@ -634,11 +646,170 @@ test('a prompt typed over a warm cache is never held', async ($, on) => {
   expect(seen.submitted).toEqual(['typed'])
 })
 
-test("a plugin's prompt is never held", async ($, on) => {
+// ---- Messages the person did not type, held for a cold cache ----
+
+const CI = { text: 'CI passed on the branch fix-login', origin: { kind: 'plugin', name: 'ci-watch' }, wait: false }
+const TASK = { text: '<task-notification>\n<task-id>b1</task-id>\n<summary>Background command "build" completed</summary>\n</task-notification>', origin: { kind: 'task-notification' }, wait: false }
+const PEER = { text: 'the schema is merged', origin: { kind: 'peer' }, wait: false }
+const SCHEDULED = { text: 'check the deploy', origin: { kind: 'scheduled-trigger' }, isMeta: true, wait: false }
+
+// The session as a person has it open: nobody would answer in one a program runs.
+const open = ($: any, isInteractive = true) => $.session.start({ cwd: '/work', surface: isInteractive ? 'terminal' : null, isInteractive })
+
+for (const [name, message, said] of [
+  ["a mod's prompt", CI, ['the ci-watch mod', CI.text]],
+  ["a background task's end", TASK, ['a background task', 'Background command "build" completed\n']],
+  ["another session's message", PEER, ['another session', PEER.text]],
+  ['a scheduled prompt', SCHEDULED, ['a scheduled prompt', SCHEDULED.text]],
+] as const) {
+  test(`${name} over a large cold context is held: the question says who sends it and what it says, and Send lets it through`, async ($, on) => {
+    const { seen } = engine(on, { cache: COLD_BIG, answer: 'Send' })
+    await open($)
+    const r = await $.prompt.submit(message as any)
+    expect(seen.questions).toHaveLength(1)
+    for (const part of [...said, '150k tokens']) expect(seen.questions[0]!.question).toContain(part)
+    expect(seen.questions[0]!.question).not.toContain('<task-id>')
+    expect(seen.questions[0]!.options).toEqual(['Send', 'Compact, then send', 'Ignore'])
+    expect(r.text).toBe(message.text)
+    expect(seen.submitted).toEqual([message.text])
+  })
+
+  test(`${name} is not held over a warm cache, nor in a running turn`, async ($, on) => {
+    const { seen, setCache } = engine(on, { cache: WARM_BIG })
+    await open($)
+    await $.prompt.submit(message as any)
+    setCache(COLD_BIG)
+    await $.prompt.submit({ ...message, turnId: 't1' } as any)
+    expect(seen.questions).toHaveLength(0)
+    expect(seen.submitted).toEqual([message.text, message.text])
+  })
+}
+
+test('nothing is held where nobody would answer, nor the work context-guard resumes', async ($, on) => {
   const { seen } = engine(on, { cache: COLD_BIG })
-  await $.prompt.submit({ text: 'sent', origin: { kind: 'plugin', name: 'x' }, wait: false } as any)
+  await open($, false)
+  await $.prompt.submit(CI as any)
+  await open($)
+  await $.prompt.submit({ text: 'go on with the tests', origin: { kind: 'plugin', name: 'context-guard' }, wait: false } as any)
   expect(seen.questions).toHaveLength(0)
-  expect(seen.submitted).toEqual(['sent'])
+  expect(seen.submitted).toEqual([CI.text, 'go on with the tests'])
+})
+
+for (const answer of ['Ignore', null]) {
+  test(`a message ${answer ? 'ignored' : 'whose question is dismissed'} is dropped, its text in the reason and not in the box`, async ($, on) => {
+    const { seen } = engine(on, { cache: COLD_BIG, answer })
+    await open($)
+    const r = await $.prompt.submit(CI as any)
+    expect(r.drop).toContain(`from the ci-watch mod: ${CI.text}`)
+    expect(seen.filled).toEqual([])
+    expect(seen.submitted).toEqual([])
+  })
+}
+
+// The engine hands over the messages that waited one at a time, each once the one before it is settled.
+test('the messages that waited behind an ignored one are ignored with it, asked once; a later one asks again', async ($, on) => {
+  const { seen, clock } = engine(on, { cache: COLD_BIG, answer: 'Ignore' })
+  await open($)
+  await $.prompt.submit(CI as any)
+  for (const message of [TASK, PEER]) {
+    await clock.advance(600)
+    expect((await $.prompt.submit(message as any)).drop).toContain('ignored with the one before it')
+  }
+  expect(seen.questions).toHaveLength(1)
+  await clock.advance(5_000)
+  await $.prompt.submit(CI as any)
+  expect(seen.questions).toHaveLength(2)
+})
+
+test("the person's own words a mod passes on are asked about even right behind an ignored message", async ($, on) => {
+  const { seen } = engine(on, { cache: COLD_BIG, answer: 'Ignore' })
+  await open($)
+  await $.prompt.submit(CI as any)
+  await $.prompt.submit({ text: 'request 3 is approved', origin: { kind: 'plugin', name: 'approvals', asUser: true }, wait: false } as any)
+  expect(seen.questions).toHaveLength(2)
+})
+
+test('Compact, then send: the messages that came meanwhile join, and go in one prompt naming who sent each', async ($, on) => {
+  const { seen, clock } = engine(on, { cache: COLD_BIG, answer: 'Compact, then send' })
+  await open($)
+  expect((await $.prompt.submit(CI as any)).drop).toContain('compacted, then the message goes')
+  await $.prompt.submit(PEER as any)
+  await clock.settle()
+  expect(seen.questions).toHaveLength(1)
+  expect(seen.compactions).toBe(1)
+  expect(seen.sent).toHaveLength(1)
+  expect(seen.sent[0].asUser).toBeUndefined()
+  expect(seen.sent[0].text).toContain(`From the ci-watch mod:\n\n${CI.text}`)
+  expect(seen.sent[0].text).toContain(`From another session:\n\n${PEER.text}`)
+})
+
+test("after the compaction, a scheduled command runs again, and the person's words a mod passes on stay theirs", async ($, on) => {
+  const { seen, clock } = engine(on, { cache: COLD_BIG, answer: 'Compact, then send' })
+  await open($)
+  await $.prompt.submit({ text: '/watch-prs all', command: { name: 'watch-prs', args: 'all' }, origin: { kind: 'scheduled-trigger' }, wait: false } as any)
+  await $.prompt.submit({ text: 'request 3 is approved', origin: { kind: 'plugin', name: 'approvals', asUser: true }, wait: false } as any)
+  await clock.settle()
+  expect(seen.ran).toEqual(['/watch-prs all'])
+  expect(seen.sent).toEqual([{ text: 'request 3 is approved', asUser: true }])
+})
+
+test('a compaction refused while the next message is settled is asked again', async ($, on) => {
+  const IN_FLIGHT = 'a turn is in flight; the conversation compacts between turns'
+  const { seen, clock } = engine(on, { cache: COLD_BIG, answer: 'Compact, then send', compactSkip: [IN_FLIGHT, IN_FLIGHT] })
+  await open($)
+  await $.prompt.submit(CI as any)
+  await clock.settle()
+  await $.prompt.submit(PEER as any)
+  await clock.advance(1_000)
+  expect(seen.compactions).toBe(3)
+  expect(seen.sent).toHaveLength(1)
+  for (const { text } of [CI, PEER]) expect(seen.sent[0].text).toContain(text)
+})
+
+test('a compaction refused says which message was not sent', async ($, on) => {
+  const { seen, clock } = engine(on, { cache: COLD_BIG, answer: 'Compact, then send', compactSkip: 'nothing to compact' })
+  await open($)
+  await $.prompt.submit(CI as any)
+  await clock.settle()
+  expect(seen.compactions).toBe(1)
+  expect(seen.sent).toEqual([])
+  expect(seen.logs.join()).toContain(CI.text)
+  expect(seen.filled).toEqual([])
+})
+
+// What the person typed waits on its question; `answer` gives theirs.
+const waitingPrompt = async ($: any, on: any) => {
+  let answer: (label: string) => void = () => undefined
+  let e: any
+  const asked = new Promise<void>(opened => {
+    e = engine(on, { cache: COLD_BIG, answer: () => new Promise<string>(resolve => ((answer = resolve), opened())) })
+  })
+  await open($)
+  const first = $.prompt.submit({ text: 'design it', ...COMPOSER } as any)
+  await asked
+  return { ...e, first, answer: (label: string) => answer(label) }
+}
+
+test("a message that comes while the person's prompt waits follows it, never as their words", async ($, on) => {
+  const { seen, clock, first, answer } = await waitingPrompt($, on)
+  await $.prompt.submit(CI as any)
+  answer('Send anyway')
+  expect((await first).text).toBe('design it')
+  await clock.settle()
+  expect(seen.questions).toHaveLength(1)
+  expect(seen.sent).toHaveLength(1)
+  expect(seen.sent[0].asUser).toBeUndefined()
+  expect(seen.sent[0].text).toContain(CI.text)
+})
+
+test("the person's prompt cancelled goes back to the box alone, the reason naming the message that joined it", async ($, on) => {
+  const { seen, clock, first, answer } = await waitingPrompt($, on)
+  await $.prompt.submit(CI as any)
+  answer('Cancel')
+  expect((await first).drop).toContain(CI.text)
+  await clock.settle()
+  expect(seen.filled).toEqual(['design it'])
+  expect(seen.submitted).toEqual([])
 })
 
 const OPUS_PICK = { model: 'opus', effort: 'high', reason: 'design' }

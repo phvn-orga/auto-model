@@ -206,12 +206,12 @@ export const turnModel = (
 }
 
 type Submitted = {
-  command?: unknown
+  command?: { name: string; args: string }
   isMeta?: true
   attachments?: readonly unknown[]
   turnId?: string
   wait?: boolean
-  origin?: { kind: string; asUser?: boolean; name?: string }
+  origin?: { kind: string; asUser?: boolean; name?: string; server?: string }
 }
 
 // The person's own gestures: Enter at the terminal, or a message through
@@ -258,7 +258,78 @@ export const isMidTurnPrompt = (e: Submitted): boolean => isPerson(e) && e.turnI
 /** Whether a submitted prompt is one the guard may hold and ask about: the person's, without an image. */
 export const isTypedPrompt = (e: Submitted): boolean => isPersonPrompt(e) && !e.attachments?.length
 
-/** Whether a typed prompt is held for a cold cache: only when there is a context worth asking about. */
+/** A message the person did not type, as the guard holds it. */
+export type HeldMessage = {
+  /** Who sends it, in words. */
+  from: string
+  text: string
+  /** A mod passed it on as the person's words: sent again, it stays theirs. */
+  asUser?: true
+  /** The skill or command it runs: sent again, it runs. */
+  command?: { name: string; args: string }
+}
+
+const SENDERS: Record<string, string> = {
+  'task-notification': 'a background task',
+  'scheduled-trigger': 'a scheduled prompt',
+  peer: 'another session',
+  'peer-send-message': 'another session',
+  'projects-relay': 'a relay',
+  coordinator: 'the coordinating session',
+  observer: 'an observer agent',
+  'observer-activity': 'an observer agent',
+  'auto-continuation': 'Claude Code',
+  'slack-ping': 'Slack',
+}
+
+// How the engine hands over another session's message.
+const PEER_MESSAGE = /^<cross-session-message(?:[^>]*? from-name="([^"]*)")?[^>]*>([\s\S]*)<\/cross-session-message>$/
+
+const senderOf = (o: Submitted['origin'], text: string): string => {
+  if (o?.kind === 'plugin') return `the ${o.name} mod`
+  if (o?.kind === 'channel') return `the ${o.server} channel`
+  const session = PEER_MESSAGE.exec(text.trim())?.[1]
+  return session ? `the session "${session}"` : (SENDERS[o?.kind ?? ''] ?? 'an unknown sender')
+}
+
+/**
+ * The message the guard may hold, when the person did not type it: whoever
+ * sends it, one that starts a turn in an idle session, without an image. Null
+ * for any other: what the person types has its own rules, one delivered into
+ * a running turn finds the cache warm, and the person already agreed to the
+ * work context-guard resumes.
+ */
+export const heldMessageOf = (e: Submitted & { text: string }): HeldMessage | null =>
+  ['composer', 'bridge', 'sdk'].includes(e.origin?.kind ?? '') || e.turnId !== undefined || e.attachments?.length || isResumePrompt(e)
+    ? null
+    : {
+        from: senderOf(e.origin, e.text),
+        text: e.text,
+        ...(e.origin?.asUser ? { asUser: true as const } : {}),
+        ...(e.command ? { command: { name: e.command.name, args: e.command.args } } : {}),
+      }
+
+/** How much of a held message the person reads. */
+const EXCERPT = 500
+
+/** A held message as the person reads it, without the engine's tags: a task's notification by its summary, and a long text by its start. */
+export const excerptOf = (text: string): string => {
+  const said = (PEER_MESSAGE.exec(text.trim())?.[2] ?? /^<task-notification>[\s\S]*?<summary>([\s\S]*?)<\/summary>/.exec(text.trim())?.[1] ?? text).trim()
+  return said.length > EXCERPT ? `${said.slice(0, EXCERPT)}…` : said
+}
+
+/** Held messages in one prompt of this mod's, each under its sender, which the model would not know otherwise. */
+export const heldText = (messages: readonly HeldMessage[]): string =>
+  ['Held until now because the prompt cache had expired.', ...messages.map(m => `From ${m.from}:\n\n${m.text}`)].join('\n\n')
+
+/**
+ * How soon after an ignored message another counts as having waited with it.
+ * The engine hands over the waiting messages one at a time, each as the one
+ * before it is settled, so they never meet while the question is open.
+ */
+export const QUEUE_GAP_MS = 1000
+
+/** Whether a prompt is held for a cold cache: only when there is a context worth asking about. */
 export const shouldHold = (c: CacheFacts): boolean => c.isCold && (c.ctxTokens ?? 0) >= SWITCH_CONTEXT_LIMIT
 
 /** The texts of API messages, in order: a string content, or its text blocks. */
@@ -708,11 +779,11 @@ export const stateText = (s: AutoModelState, excluded: readonly string[], exclud
   ].join('\n\n')
 }
 
-/** What the person may answer about a held prompt; a dismissed question puts the prompt back in the box. */
-export type HoldChoice = 'cancel' | 'new' | 'compact' | 'send' | 'switch' | 'keep'
+/** What the person may answer about a held prompt; a dismissed question puts the prompt back in the box, and ignores a message they did not type. */
+export type HoldChoice = 'cancel' | 'new' | 'compact' | 'send' | 'switch' | 'keep' | 'ignore'
 
-/** A typed prompt held: the context it would re-read, and with `shift`, the model the work calls for beside the one that runs on a warm cache. */
-export type Held = { tokens: number; shift?: { direction: 'up' | 'down'; want: ModelName; current: string } }
+/** A prompt held: the context it would re-read; with `shift`, the model the work calls for beside the one that runs on a warm cache; with `message`, one the person did not type. */
+export type Held = { tokens: number; shift?: { direction: 'up' | 'down'; want: ModelName; current: string }; message?: HeldMessage }
 
 /**
  * What the person is asked about a held prompt: the question, its chip, and
@@ -723,6 +794,17 @@ export type Held = { tokens: number; shift?: { direction: 'up' | 'down'; want: M
 export const holdAsk = (held: Held): { question: string; header: string; choices: [HoldChoice, string][] } => {
   const k = Math.round(held.tokens / 1000)
   const s = held.shift
+  if (held.message) {
+    return {
+      question: `The prompt cache expired, and a message came from ${held.message.from}:\n\n${excerptOf(held.message.text)}\n\nSending it re-reads the whole context, ${k}k tokens. What should happen to it?`,
+      header: 'Cold cache',
+      choices: [
+        ['send', 'Send'],
+        ['compact', 'Compact, then send'],
+        ['ignore', 'Ignore'],
+      ],
+    }
+  }
   if (!s) {
     return {
       question: `The prompt cache expired: sending now re-reads the whole context, ${k}k tokens. What should happen to this prompt?`,
@@ -751,9 +833,9 @@ export const holdAsk = (held: Held): { question: string; header: string; choices
   }
 }
 
-/** The choice an answer names; anything else (text typed under Other) puts the prompt back. */
+/** The choice an answer names; anything else (text typed under Other) puts the prompt back, or ignores the message where that is a choice. */
 export const holdChoiceOf = (answer: string | null, choices: readonly [HoldChoice, string][]): HoldChoice =>
-  choices.find(([, label]) => label === answer)?.[0] ?? 'cancel'
+  choices.find(([, label]) => label === answer)?.[0] ?? choices.find(([choice]) => choice === 'ignore')?.[0] ?? 'cancel'
 
 /** How many subagents the state keeps, the latest. */
 export const AGENTS_KEEP = 30

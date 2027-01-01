@@ -16,6 +16,7 @@ import {
   loaded,
   promptFailed,
   promptSubmit,
+  readAttendance,
   readOptions,
   readState,
   runCommand,
@@ -39,6 +40,7 @@ export const register: Register = (on, options) => {
   on('autoModel.askAgain', async $ => ({ value: await askAgain($) }))
 
   on('session.start', async ($, e, next) => {
+    readAttendance(e)
     await enterConversation($)
     await $.command.register({
       name: 'auto-model',
