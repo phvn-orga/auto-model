@@ -24,7 +24,7 @@ Linux and Windows are both supported.
 - Reads the brief an Orca worker receives as a subagent's brief, on its task alone (see below).
 - Keeps the prompt cache in mind. Each model has its own cache, so a switch re-reads the whole context. When the classifier's model cannot apply (see below), the current model stays and only the effort moves.
 - Tells the main thread which model it runs on: at the first turn, each time the model changes, and again after a compaction. The line joins the end of the conversation, so the prompt cache holds.
-- Holds a typed prompt when the cache is cold and the context is large, and asks what to do with it (see below).
+- Holds any message that would wake an idle session when the cache is cold and the context is large, whoever sends it, and asks what to do with it (see below).
 - Proposes a new conversation when the work calls for a model the session cannot switch to and the gap is worth it.
 - Reads the topic register of the `topics` mod when it is installed, so a prompt that carries on an open topic is picked at that topic's level. It works without `topics`.
 - Runs the turn that resumes the work after a compaction on the model the agent asked for, when the `context-guard` mod is installed (see below). It works without `context-guard`.
@@ -41,7 +41,7 @@ The classifier's guide is versioned. Each pick records the guide version that ma
 | Over 80k tokens, cache cold | applies | never by itself |
 | First turn after a compaction | applies | never by itself |
 
-A question is only asked for a prompt you type. For any other (a notification, another mod's prompt), the model stays.
+A question about the model is only asked for a prompt you type. For any other (a notification, another mod's prompt), the model stays.
 
 You can always choose the model: a pin, a `#` prefix, or the answer to a held prompt.
 
@@ -63,7 +63,7 @@ The task is what follows the line `=== TASK ===`. The classifier reads it alone,
 
 ### Held prompts
 
-When the cache is cold and the context is large, or the classifier wants another model while a warm cache argues against switching, the prompt waits and the person is asked through `$.ui.ask`:
+When the cache is cold and the context is large (80k tokens or more), or the classifier wants another model while a warm cache argues against switching, the prompt waits and the person is asked through `$.ui.ask`:
 
 | Choice | Effect |
 |---|---|
@@ -74,6 +74,21 @@ When the cache is cold and the context is large, or the classifier wants another
 | New conversation | Starts a new conversation, then sends the prompt again. |
 
 The engine refuses compact and load from `prompt.submit`, so "Compact" and "New conversation" drop the prompt and send it again once they ran. A prompt typed while the question is open joins it.
+
+### Held messages
+
+A message you did not type is held too when it would wake the session on a cold cache over a large context: a CI result or any other mod's prompt, the end of a background task, another session's message, a scheduled prompt. The question says who sends it and shows its text:
+
+| Choice | Effect |
+|---|---|
+| Send | The message goes as it came. |
+| Compact, then send | Compacts the conversation, then sends the message again. |
+| Ignore | The message is dropped. A dismissed question does the same. Its text stays in the transcript. |
+| Words of your own | The message goes, then your words as a prompt. |
+
+One answer covers the messages that waited behind the first: sent, they find the cache warm; compacted, they all go in one prompt that names each sender; ignored, they are ignored too. Your own words passed on by a mod (a reply to a topic, the answer to an approval) and a scheduled command are each asked about alone, without the choice to compact: sent again, the first would read as refused to its mod, and the second could run twice.
+
+Never held: a message delivered into a running turn, the work `context-guard` resumes after a compaction, anything in the session of an Orca worker, whose terminal nobody watches, a message with an image, and anything in a session a program runs (`claude -p`, the SDK).
 
 ## Usage
 
@@ -124,6 +139,8 @@ The types are in `plugin/types/index.d.ts`.
 - A worker shown as a chat in Orca is told the model its chat opened on, whoever chose it, so a model its coordinator named is not pinned there.
 - The line that tells the main thread its model rides the request after the one that changed it. A turn of a single request leaves it to the next turn.
 - A session that already holds more than 80k tokens when it starts gets a free switch on the first turn only.
+- A message sent again after a compaction reaches the agent as this mod's, with its sender named in the text. The mod that sent it was answered that it did not go.
+- A scheduled prompt held stops its schedule's work until you answer.
 - Answering a held prompt from a phone through Remote Control has not been verified.
 - A resend that fails for a phone prompt is only reported in a toast, which the phone does not show.
 - The band row is drawn in the terminal only. Remote Control does not show it.
