@@ -594,7 +594,8 @@ async function afterMessageAnswer($: $, e: any, next: any, choice: HoldChoice, b
     return { drop: 'auto-model: the conversation is compacted, then the message goes.' }
   }
   if (choice === 'ignore') {
-    ignoredAt = await $.clock.now()
+    // One asked about by itself says nothing of those behind it.
+    if (!batch.messages[0]?.isSentOnce) ignoredAt = await $.clock.now()
     return giveBack($, batch, 'auto-model: ignored.')
   }
   const r = await goOn(e, next)
@@ -608,6 +609,12 @@ async function afterMessageAnswer($: $, e: any, next: any, choice: HoldChoice, b
 // prompt it would run under: what is held leaves its hook, and is sent again
 // once the session call ran, outside any hook.
 function sendLater($: $, choice: 'compact' | 'new', batch: Batch, want?: ModelName) {
+  // Another question's answer already started one: this joins it.
+  if (pending) {
+    if (batch.typed) joinPending(pending, { text: batch.typed.text, origin: batch.typed.origin })
+    pending.messages.push(...batch.messages)
+    return
+  }
   pending = batch
   $.clock.after(0, () => void sendAfter($, choice, batch, want).catch(() => undefined))
 }
@@ -711,9 +718,9 @@ function join(typed: Typed, text: string) {
 }
 
 // A prompt typed before the compaction or the new conversation is there goes with what waits for it.
-function joinPending(batch: Batch, e: { text: string; origin?: { kind: string } }) {
-  if (batch.typed) return join(batch.typed, e.text)
-  batch.typed = { text: e.text, origin: e.origin?.kind }
+function joinPending(batch: Batch, typed: Typed) {
+  if (batch.typed) return join(batch.typed, typed.text)
+  batch.typed = typed
   early = null
   return { drop: 'auto-model: the prompt goes once the conversation is compacted.' }
 }
@@ -761,7 +768,7 @@ export async function promptSubmit($: $, e: any, next: any) {
     await patch($, { isWorker: true })
     return goOn(e, next)
   }
-  if (pending !== null) return joinPending(pending, e)
+  if (pending !== null) return joinPending(pending, { text: e.text, origin: e.origin?.kind })
   if (asking !== null) return join(asking, e.text)
   const facts = await readCacheFacts($)
   if (shouldHold(facts)) {

@@ -731,6 +731,14 @@ for (const [name, message] of [["the person's words a mod passes on", APPROVAL],
     await $.prompt.submit(message as any)
     expect(seen.questions.map(q => q.options)).toEqual([['Send', 'Compact, then send', 'Ignore'], ['Send', 'Ignore']])
   })
+
+  test(`${name}, ignored, leaves the message behind it to its own question`, async ($, on) => {
+    const { seen } = engine(on, { cache: COLD_BIG, answer: 'Ignore' })
+    await open($)
+    await $.prompt.submit(message as any)
+    await $.prompt.submit(CI as any)
+    expect(seen.questions).toHaveLength(2)
+  })
 }
 
 test('words typed in place of a choice send the message, and follow it as the person\'s', async ($, on) => {
