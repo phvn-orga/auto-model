@@ -30,7 +30,7 @@ Linux and Windows are both supported.
 - Runs the turn that resumes the work after a compaction on the model the agent asked for, when the `context-guard` mod is installed (see below). It works without `context-guard`.
 - Draws one row above the prompt: the model and effort pill, a spinner while the classifier reads, and the reason once the pill is clicked. With a subagent's transcript open, the row shows that subagent's model and why.
 
-The classifier's guide is versioned. Each pick records the guide version that made it. The current guide (version 13) describes the 5.6 models.
+The classifier's guide is versioned. Each pick records the guide version that made it. The current guide (version 14) describes the 5.6 models.
 
 ### When the model changes
 
