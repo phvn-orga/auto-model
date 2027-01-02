@@ -39,6 +39,8 @@ type Options = {
   spawned?: string
   /** What context-guard publishes as the model asked for; absent: the mod is not there. */
   askedModel?: unknown
+  /** What context-guard publishes as the turn the resumed work shares with another prompt. */
+  sharedTurn?: unknown
   /** What the person answers to a held prompt's question: a label, `null` to dismiss it, or a function of the question. */
   answer?: string | null | ((question: string) => string | null | Promise<string | null>)
   /** The main conversation's rows, by uuid, oldest first. */
@@ -119,6 +121,7 @@ const engine = (on: any, opts: Options) => {
     if (e.plugin === 'auto-model' && e.key === 'picker') return { value: { value: { shape: SHAPE, value: values.picker }, version } }
     if (e.plugin === 'topics' && e.key === 'register') return { value: { value: opts.topics, version: 1 } }
     if (e.plugin === 'context-guard' && e.key === 'askedModel') return { value: { value: opts.askedModel, version: 1 } }
+    if (e.plugin === 'context-guard' && e.key === 'sharedTurn') return { value: { value: opts.sharedTurn, version: 1 } }
     return next(e)
   })
   on('session.append', (_: any, e: any, next: any) => (seen.told.push({ step: seen.steps.length, text: e.message.content[0].text }), next(e)))
@@ -1124,6 +1127,39 @@ test('typed into the turn the agent moved down, a prompt that calls for more mov
   await $.prompt.submit({ text: 'and rethink the module layout', ...COMPOSER, turnId: 'r1' } as any)
   await request($, { turnId: 'r1', index: 1, model: OPUS })
   expect(seen.steps.map(s => s.model)).toEqual(['haiku', 'opus'])
+})
+
+// The work joins the turn of a prompt that waited for the compaction: context-guard says which at its start.
+const SHARED = { turnId: 't1', work: 'Rename the thirty call sites.', asked: { model: 'haiku', reason: 'renames' } }
+
+for (const [who, origin] of [['the person', COMPOSER.origin], ['another mod', { kind: 'plugin', name: 'ci-watch' }]] as const) {
+  test(`a turn the resumed work shares with a prompt of ${who} runs on the model the agent asked for, its effort picked for both, and the next turn does not`, async ($, on) => {
+    const opts: Options = { cache: COMPACTED, auto: { lastModel: OPUS, isCompacted: true }, sharedTurn: SHARED, pick: { model: 'sonnet', effort: 'medium' } }
+    const { seen, auto } = engine(on, opts)
+    await sentTurn($, 'what is left?', origin)
+    expect(seen.questions).toEqual([])
+    expect(seen.asks.at(-1)).toContain('model chosen by the agent: haiku')
+    expect(seen.asks.at(-1)).toContain('what is left?\n\nRename the thirty call sites.')
+    expect(seen.steps[0]).toMatchObject({ model: 'haiku', effort: 'medium' })
+    expect(auto().history.at(-1)).toMatchObject({ kept: 'haiku', source: 'agent', agentReason: 'renames' })
+    await sentTurn($, 'CI passed', NOTIFICATION, 't2')
+    expect(seen.asks.at(-1)).not.toContain('chosen by the agent')
+    expect(seen.asks.at(-1)).not.toContain('CI passed\n\nRename the thirty call sites.')
+  })
+}
+
+test('a shared turn for which the agent asked for no model still has its pick made for the work too', async ($, on) => {
+  const opts: Options = { cache: COMPACTED, auto: { lastModel: OPUS, isCompacted: true }, sharedTurn: { ...SHARED, asked: null }, pick: HAIKU_PICK }
+  const { seen, auto } = engine(on, opts)
+  await mainTurn($, 'what is left?')
+  expect(seen.asks.at(-1)).toContain('Rename the thirty call sites.')
+  expect(auto().applied?.source).not.toBe('agent')
+})
+
+test("a pin of the person wins over the agent's request in a shared turn", async ($, on) => {
+  const { seen } = engine(on, { cache: COMPACTED, auto: { lastModel: OPUS, pin: 'opus', isCompacted: true }, sharedTurn: SHARED })
+  await mainTurn($, 'what is left?')
+  expect(seen.steps[0]).toMatchObject({ model: OPUS })
 })
 
 test("a pin of the person wins over the agent's request", async ($, on) => {

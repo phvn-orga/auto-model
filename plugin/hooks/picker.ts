@@ -58,6 +58,7 @@ import {
   putAgent,
   QUEUE_GAP_MS,
   raisePick,
+  sharedWorkFrom,
   shiftOf,
   shouldHold,
   stateText,
@@ -74,7 +75,7 @@ import {
   wantedLately,
   whyRows,
 } from './rules'
-import type { Ask, AskedModel, CacheFacts, Effort, Held, HeldMessage, HoldChoice, LinkedIssue, ModelName, ModelSource, Pick, SwitchRoom, TopicView, TurnFacts, UnpickedSource } from './rules'
+import type { Ask, AskedModel, CacheFacts, Effort, Held, HeldMessage, HoldChoice, LinkedIssue, ModelName, ModelSource, Pick, SharedWork, SwitchRoom, TopicView, TurnFacts, UnpickedSource } from './rules'
 
 type $ = EngineInterface
 
@@ -84,7 +85,7 @@ type $ = EngineInterface
 declare module 'claude-code' {
   interface PluginState {
     topics: { register: unknown }
-    'context-guard': { askedModel: unknown }
+    'context-guard': { askedModel: unknown; sharedTurn: unknown }
   }
 }
 
@@ -238,6 +239,15 @@ async function readTopics($: $): Promise<TopicView[]> {
 async function readAsked($: $): Promise<AskedModel | null> {
   try {
     return askedModelFrom((await $.state.get({ plugin: 'context-guard', key: 'askedModel' })).value, allowedModels(excluded))
+  } catch {
+    return null
+  }
+}
+
+// The work left before a compaction that joined this turn, which another prompt started; null for any other turn, or when context-guard is not there.
+async function readShared($: $, turnId: string): Promise<SharedWork | null> {
+  try {
+    return sharedWorkFrom((await $.state.get({ plugin: 'context-guard', key: 'sharedTurn' })).value, turnId, allowedModels(excluded))
   } catch {
     return null
   }
@@ -1005,6 +1015,13 @@ export async function* step($: $, e: any, next: any): AsyncGenerator<any, any> {
         // Joined to the turn's prompt: what its submit classified no longer stands.
         if (e.index === 0) early = null
         turnText = e.index === 0 && turnText.trim() !== '' ? `${turnText}\n\n${midTurnText}` : midTurnText
+      }
+      // context-guard says at the turn's start that the work to resume joined it: the pick is for both.
+      const shared = e.index === 0 ? await readShared($, e.turnId) : null
+      if (shared) {
+        early = null
+        asked = shared.asked
+        turnText = `${turnText}\n\n${shared.work}`
       }
       const isMidTurn = midTurnText !== null && e.index > 0
       if (midTurnText !== null) {
