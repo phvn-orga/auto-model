@@ -58,6 +58,7 @@ import {
   putAgent,
   QUEUE_GAP_MS,
   raisePick,
+  sharedWorkFrom,
   shiftOf,
   shouldHold,
   stateText,
@@ -74,7 +75,7 @@ import {
   wantedLately,
   whyRows,
 } from './rules'
-import type { Ask, AskedModel, CacheFacts, Effort, Held, HeldMessage, HoldChoice, LinkedIssue, ModelName, ModelSource, Pick, SwitchRoom, TopicView, TurnFacts, UnpickedSource } from './rules'
+import type { Ask, AskedModel, CacheFacts, Effort, Held, HeldMessage, HoldChoice, LinkedIssue, ModelName, ModelSource, Pick, SharedWork, SwitchRoom, TopicView, TurnFacts, UnpickedSource } from './rules'
 
 type $ = EngineInterface
 
@@ -84,7 +85,7 @@ type $ = EngineInterface
 declare module 'claude-code' {
   interface PluginState {
     topics: { register: unknown }
-    'context-guard': { askedModel: unknown }
+    'context-guard': { askedModel: unknown; sharedTurn: unknown }
   }
 }
 
@@ -188,6 +189,8 @@ const COMING_KEEP = 20
 // Whether the running turn answers words of the person, and the model the agent asked for it.
 let isPersons = false
 let asked: AskedModel | null = null
+// The work to resume that joined the running turn, which the classifier reads beside its prompt.
+let turnWork: string | null = null
 // Whether a person is at the prompt: in a session a program runs, nobody
 // answers about a message the person did not type, so none is held.
 let isAttended = false
@@ -243,6 +246,15 @@ async function readAsked($: $): Promise<AskedModel | null> {
   }
 }
 
+// The work left before a compaction that joined this turn, which another prompt started; null for any other turn, or when context-guard is not there.
+async function readShared($: $, turnId: string): Promise<SharedWork | null> {
+  try {
+    return sharedWorkFrom((await $.state.get({ plugin: 'context-guard', key: 'sharedTurn' })).value, turnId, allowedModels(excluded))
+  } catch {
+    return null
+  }
+}
+
 // One Haiku call: the guide as a cached system prompt, the request as the
 // user message, the reply held to a schema. Null when it gives no pick.
 async function classify($: $, ask: Ask): Promise<Pick | null> {
@@ -281,11 +293,12 @@ function promptAsk(
   current: string,
   topics: readonly TopicView[],
   room: SwitchRoom,
-  more: { runningTurn?: { edits: number; tools: number } | null; chosen?: Extract<Ask, { kind: 'prompt' }>['chosen'] } = {},
+  more: { runningTurn?: { edits: number; tools: number } | null; chosen?: Extract<Ask, { kind: 'prompt' }>['chosen']; work?: string | null } = {},
 ): Extract<Ask, { kind: 'prompt' }> {
   return {
     kind: 'prompt',
     text,
+    work: more.work ?? null,
     previousAnswer: s.lastAnswer,
     currentModel: current,
     lastPick: s.pick,
@@ -413,7 +426,7 @@ async function decide($: $, sessionModel: string, facts: CacheFacts, isMidTurn: 
           ...(isBound ? { session: { currentModel: current, room, chosen: by } } : {}),
           allowed: allowedModels(excluded),
         }
-      : promptAsk(s, turnText, facts, current, await readTopics($), room, { runningTurn: isMidTurn || isInTurn ? turnCounts : null, chosen: by })
+      : promptAsk(s, turnText, facts, current, await readTopics($), room, { runningTurn: isMidTurn || isInTurn ? turnCounts : null, chosen: by, work: turnWork })
     raw = await classifyPrompt($, ask)
   }
   if (isAgain && !raw) {
@@ -810,6 +823,7 @@ export async function turnStart($: $, e: { text: string; agentId?: string }) {
     turnEpoch += 1
     hasDecision = false
     turnText = e.text
+    turnWork = null
     midTurnText = null
     turnCounts = { edits: 0, tools: 0 }
     isPlainTurn = isPlainNext
@@ -1006,12 +1020,22 @@ export async function* step($: $, e: any, next: any): AsyncGenerator<any, any> {
         if (e.index === 0) early = null
         turnText = e.index === 0 && turnText.trim() !== '' ? `${turnText}\n\n${midTurnText}` : midTurnText
       }
+      // context-guard says at the turn's start that the work to resume joined it: the pick is for both.
+      const shared = e.index === 0 ? await readShared($, e.turnId) : null
+      if (shared) {
+        early = null
+        asked = shared.asked
+        turnWork = shared.work
+      }
       const isMidTurn = midTurnText !== null && e.index > 0
       if (midTurnText !== null) {
         coming = coming.filter(c => !c.isMidTurn)
         isPersons = true
         // What the agent asked for was for the work it resumed: this prompt is the person's.
-        if (isMidTurn) asked = null
+        if (isMidTurn) {
+          asked = null
+          turnWork = null
+        }
       }
       midTurnText = null
       turnEpoch += 1
@@ -1161,6 +1185,7 @@ export async function enterConversation($: $) {
     early = null
     again = null
     asked = null
+    turnWork = null
     turnText = ''
     scanned = 0
     base = null

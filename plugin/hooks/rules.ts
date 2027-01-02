@@ -399,6 +399,15 @@ export const askedModelFrom = (value: unknown, allowed: readonly ModelName[]): A
   return { model: nearestAllowed(v.model, allowed), reason: typeof v.reason === 'string' ? v.reason : '' }
 }
 
+/** The work to resume that joined a turn another prompt started, and the model the agent asked for it. */
+export type SharedWork = { work: string; asked: AskedModel | null }
+
+/** The work that joined this turn, as read off context-guard's state (`{ plugin: 'context-guard', key: 'sharedTurn' }`); null for another turn, or for anything else. */
+export const sharedWorkFrom = (value: unknown, turnId: string, allowed: readonly ModelName[]): SharedWork | null => {
+  const v = (value ?? {}) as Record<string, unknown>
+  return v.turnId === turnId && typeof v.work === 'string' ? { work: v.work, asked: askedModelFrom(v.asked, allowed) } : null
+}
+
 export const isOpen = (t: { state: TopicView['state'] }) => t.state !== 'done'
 
 /** How many done topics the classifier reads beside the open ones, the latest. */
@@ -467,6 +476,8 @@ export type Ask =
   | (SwitchFacts & {
       kind: 'prompt'
       text: string
+      /** The work left before a compaction, which the turn does before it handles the prompt; null for none. */
+      work?: string | null
       previousAnswer: string
       lastPick: Pick | null
       isPlanMode: boolean
@@ -539,6 +550,7 @@ export const askText = (a: Ask): string => {
     `<prompt>`,
     head(a.text, PROMPT_HEAD) || '(empty: a continuation)',
     `</prompt>`,
+    ...(a.work ? [`<work_done_first_in_this_turn>`, head(a.work, PROMPT_HEAD), `</work_done_first_in_this_turn>`] : []),
     ...issues,
     `<previous_answer_tail>`,
     a.previousAnswer.slice(-ANSWER_TAIL) || '(none)',

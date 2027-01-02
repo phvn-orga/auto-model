@@ -47,6 +47,8 @@ You can always choose the model: a pin, a `#` prefix, or the answer to a held pr
 
 The agent can choose it too, when it asks `context-guard` for a compaction. The turn that resumes the work then runs on that model, up or down, without a question. An excluded model moves to the nearest allowed one, and your pin wins. After a move down, your prompts can move the session back up without a question. The history of decisions says that the agent asked, and why.
 
+When a prompt arrived during the compaction, `context-guard` (0.5.0 or later) gives that prompt and the work the same turn. The turn still runs on the model the agent asked for, and the effort is picked for both.
+
 ### Orca workers
 
 A worker started by [Orca](https://github.com/stablyai/orca)'s orchestration is a session of its own, and Orca types its brief into it as a person would. The mod recognises that brief by the fixed text Orca opens it with, from the start of the prompt:
