@@ -1139,12 +1139,12 @@ for (const [who, origin] of [['the person', COMPOSER.origin], ['another mod', { 
     await sentTurn($, 'what is left?', origin)
     expect(seen.questions).toEqual([])
     expect(seen.asks.at(-1)).toContain('model chosen by the agent: haiku')
-    expect(seen.asks.at(-1)).toContain('what is left?\n\nRename the thirty call sites.')
+    expect(seen.asks.at(-1)).toContain('<work_done_first_in_this_turn>\nRename the thirty call sites.')
     expect(seen.steps[0]).toMatchObject({ model: 'haiku', effort: 'medium' })
     expect(auto().history.at(-1)).toMatchObject({ kept: 'haiku', source: 'agent', agentReason: 'renames' })
     await sentTurn($, 'CI passed', NOTIFICATION, 't2')
     expect(seen.asks.at(-1)).not.toContain('chosen by the agent')
-    expect(seen.asks.at(-1)).not.toContain('CI passed\n\nRename the thirty call sites.')
+    expect(seen.asks.at(-1)).not.toContain('work_done_first_in_this_turn')
   })
 }
 
@@ -1154,6 +1154,19 @@ test('a shared turn for which the agent asked for no model still has its pick ma
   await mainTurn($, 'what is left?')
   expect(seen.asks.at(-1)).toContain('Rename the thirty call sites.')
   expect(auto().applied?.source).not.toBe('agent')
+})
+
+test('an Orca brief that shares the turn is still read as one, and the model its coordinator named wins', async ($, on) => {
+  const { seen, auto } = engine(on, { cache: COMPACTED, auto: { lastModel: 'claude-haiku-5-5', isCompacted: true }, sharedTurn: SHARED })
+  await mainTurn($, orcaBrief('Rename the flag.', 'Configured model=opus'))
+  expect(auto().pin).toBe('opus')
+  expect(seen.steps[0]).toMatchObject({ model: 'opus' })
+})
+
+test('a long prompt does not hide the work from the classifier', async ($, on) => {
+  const { seen } = engine(on, { cache: COMPACTED, auto: { lastModel: OPUS, isCompacted: true }, sharedTurn: SHARED })
+  await mainTurn($, `what is this? ${'log '.repeat(3000)}`)
+  expect(seen.asks.at(-1)).toContain('Rename the thirty call sites.')
 })
 
 test("a pin of the person wins over the agent's request in a shared turn", async ($, on) => {

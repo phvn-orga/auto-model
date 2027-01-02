@@ -476,6 +476,8 @@ export type Ask =
   | (SwitchFacts & {
       kind: 'prompt'
       text: string
+      /** The work left before a compaction, which the turn does before it handles the prompt; null for none. */
+      work?: string | null
       previousAnswer: string
       lastPick: Pick | null
       isPlanMode: boolean
@@ -548,6 +550,7 @@ export const askText = (a: Ask): string => {
     `<prompt>`,
     head(a.text, PROMPT_HEAD) || '(empty: a continuation)',
     `</prompt>`,
+    ...(a.work ? [`<work_done_first_in_this_turn>`, head(a.work, PROMPT_HEAD), `</work_done_first_in_this_turn>`] : []),
     ...issues,
     `<previous_answer_tail>`,
     a.previousAnswer.slice(-ANSWER_TAIL) || '(none)',
